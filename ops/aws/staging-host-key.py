@@ -36,11 +36,9 @@ set +x
 set -euo pipefail
 umask 077
 
-key=/etc/ssh/ssh_host_ed25519_key
-ssh-keygen -A
-printf 'HostKey %s\\n' "$key" >/etc/ssh/sshd_config.d/60-groceries-staging-host-key.conf
-python3 - "$key.pub" <<'PUBLISH_KEY'
-import sys
+python3 - <<'PUBLISH_KEY'
+import subprocess
+import tempfile
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -49,7 +47,23 @@ from urllib.request import Request, urlopen
 """
         + f"url = {json.dumps(url)}\n"
         + """
-public_key = Path(sys.argv[1]).read_bytes()
+ssh_directory = Path("/etc/ssh")
+key = ssh_directory / "ssh_host_ed25519_key"
+public_key_file = key.with_suffix(".pub")
+with tempfile.TemporaryDirectory(dir=ssh_directory) as directory:
+    new_key = Path(directory) / "host-key"
+    subprocess.run(
+        ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(new_key)],
+        check=True,
+    )
+    new_key.replace(key)
+    new_key.with_suffix(".pub").replace(public_key_file)
+
+config_directory = ssh_directory / "sshd_config.d"
+config_directory.mkdir(mode=0o755, exist_ok=True)
+(config_directory / "00-groceries-staging-host-key.conf").write_text(f"HostKey {key}\\n")
+
+public_key = public_key_file.read_bytes()
 request = Request(url, data=public_key, headers={"If-None-Match": "*"}, method="PUT")
 for attempt in range(6):
     try:
@@ -59,12 +73,12 @@ for attempt in range(6):
         if error.code == 412:
             break  # A prior attempt already registered this boot's key.
         if error.code != 409 and error.code < 500:
-            sys.exit(f"Enrollment upload rejected with HTTP {error.code}.")
+            raise SystemExit(f"Enrollment upload rejected with HTTP {error.code}.") from None
     except (TimeoutError, URLError):
         pass
     time.sleep(3)
 else:
-    sys.exit("The staging SSH host-key upload did not succeed.")
+    raise SystemExit("The staging SSH host-key upload did not succeed.")
 PUBLISH_KEY
 
 install -d -o root -g root -m 0755 /run/sshd
