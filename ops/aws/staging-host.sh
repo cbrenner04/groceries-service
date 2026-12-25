@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+set +x
 set -euo pipefail
 
 usage() {
@@ -10,6 +11,7 @@ Usage:
 RUN_ID must be unique per attempt, with 1–40 lowercase letters, digits or hyphens, starting with a letter or digit.
 EXPIRES_AT must be in UTC (YYYY-MM-DDTHH:MM:SSZ).
 SSH_IPV4_CIDR must be the automation runner's public IPv4 address with a /32 suffix.
+Create requires AWS_STAGING_HOST_KEY_BUCKET and an unused STAGING_KNOWN_HOSTS_FILE path.
 USAGE
   exit 2
 }
@@ -41,6 +43,42 @@ check_operation() {
   jq -e '(.operations // [.operation]) | length > 0 and all(.[]; .status and .status != "Failed")' >/dev/null
 }
 
+enroll_host_key() {
+  local ip=$1 listing public_key current deadline=$((SECONDS + 300))
+  while ((SECONDS < deadline)); do
+    listing=$(aws s3api list-objects-v2 --region us-east-1 --no-cli-pager --output json \
+      --cli-connect-timeout 5 --cli-read-timeout 10 --no-paginate --max-keys 1 \
+      --bucket "$bucket" --prefix "$object_key")
+    if jq -e --arg key "$object_key" '
+      any(.Contents[]?; .Key == $key and .Size > 0 and .Size <= 512)
+    ' <<<"$listing" >/dev/null; then
+      aws s3api get-object --region us-east-1 --no-cli-pager --output json \
+        --cli-connect-timeout 5 --cli-read-timeout 10 --bucket "$bucket" --key "$object_key" \
+        "$enrollment_dir/host-key.pub" >/dev/null
+      public_key=$(cut -d ' ' -f1,2 "$enrollment_dir/host-key.pub")
+      [[ "$public_key" =~ ^ssh-ed25519\ [A-Za-z0-9+/]+={0,2}$ ]] &&
+        ssh-keygen -lf "$enrollment_dir/host-key.pub" >/dev/null 2>&1 ||
+        fail "Invalid SSH host-key enrollment for run $run_id."
+      current=$(read_instance) || fail "Could not confirm run $run_id after SSH enrollment."
+      jq -e --arg name "$name" --arg ip "$ip" --arg run_id "$run_id" --arg expiry "$expiry" '
+        .instance
+        | .name == $name and .state.name == "running" and .publicIpAddress == $ip
+          and ([.tags[] | select(.key == "groceries-environment").value] == ["disposable-staging"])
+          and ([.tags[] | select(.key == "groceries-run-id").value] == [$run_id])
+          and ([.tags[] | select(.key == "groceries-expires-at").value] == [$expiry])
+          and ($expiry | fromdateiso8601) > now
+      ' <<<"$current" >/dev/null || fail "Host identity changed during SSH enrollment for run $run_id."
+      (set -C; printf '%s %s\n' "$ip" "$public_key" >"$known_hosts") ||
+        fail "Could not write the SSH pin for run $run_id."
+      return 0
+    fi
+    jq -e '.KeyCount == 0 and .IsTruncated == false' <<<"$listing" >/dev/null ||
+      fail "Unexpected SSH enrollment object for run $run_id."
+    sleep 3
+  done
+  fail "Timed out waiting for SSH host-key enrollment for run $run_id."
+}
+
 action=${1:-}
 run_id=${2:-}
 [[ "$run_id" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || usage
@@ -52,6 +90,8 @@ case "$action" in
     expiry=$3
     ssh_cidr=$4
     bundle=${5:-nano_3_0}
+    bucket=${AWS_STAGING_HOST_KEY_BUCKET:-}
+    known_hosts=${STAGING_KNOWN_HOSTS_FILE:-}
     [[ "$bundle" == nano_3_0 || "$bundle" == micro_3_0 ]] || usage
     jq -en --arg expiry "$expiry" '
       ($expiry | fromdateiso8601) as $deadline
@@ -63,6 +103,17 @@ case "$action" in
         | all(.[]; tonumber <= 255 and (tonumber | tostring) == .))
     ' >/dev/null || fail "SSH ingress requires a single IPv4 /32."
 
+    [[ "$bucket" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] ||
+      fail "Set AWS_STAGING_HOST_KEY_BUCKET from the staging access stack."
+    [[ -n "$known_hosts" && ! -e "$known_hosts" && ! -L "$known_hosts" &&
+      -d "$(dirname -- "$known_hosts")" ]] || fail "Set STAGING_KNOWN_HOSTS_FILE to an unused path."
+    umask 077
+    enrollment_dir=$(mktemp -d)
+    trap 'rm -rf -- "$enrollment_dir"' EXIT
+    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    object_key="ssh-host-keys/$run_id/$(openssl rand -hex 16)"
+    python3 "$script_dir/staging-host-key.py" "$bucket" "$object_key" "$enrollment_dir/launch.sh"
+
     # Record the run before making a request that could succeed even if the
     # caller loses the response.
     printf 'Provisioning Lightsail run %s, expiring at %s\n' "$run_id" "$expiry" >&2
@@ -73,7 +124,8 @@ case "$action" in
     )
     lightsail create-instances --instance-names "$name" --availability-zone us-east-1a \
       --blueprint-id ubuntu_24_04 --bundle-id "$bundle" --ip-address-type ipv4 \
-      --tags "${tags[@]}" | check_operation || fail "Create failed for run $run_id."
+      --tags "${tags[@]}" --user-data "file://$enrollment_dir/launch.sh" |
+      check_operation || fail "Create failed for run $run_id."
 
     for ((attempt = 0; attempt < 60; attempt++)); do
       if instance=$(read_instance); then
@@ -88,6 +140,7 @@ case "$action" in
             'fromPort=80,toPort=80,protocol=tcp,cidrs=0.0.0.0/0' \
             'fromPort=443,toPort=443,protocol=tcp,cidrs=0.0.0.0/0' \
             | check_operation || fail "Firewall update failed for run $run_id."
+          enroll_host_key "$(jq -r '.ip' <<<"$metadata")"
           printf '%s\n' "$metadata"
           exit 0
         fi
