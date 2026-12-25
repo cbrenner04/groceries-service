@@ -274,6 +274,43 @@ jobs:
           printf '%s %s\n' "$STAGING_IPV4" "${{ needs.provision.outputs.ssh_host_key }}" >"$known_hosts"
           ssh-keygen -F "$STAGING_IPV4" -f "$known_hosts" >/dev/null
           echo "STAGING_KNOWN_HOSTS_FILE=$known_hosts" >> "$GITHUB_ENV"
+      - name: Allow this runner through the staging SSH firewall
+        run: |
+          set -euo pipefail
+          if ! runner_ip=$(curl -fsS https://api.ipify.org); then
+            echo "::error::Could not resolve this runner public IPv4."
+            exit 1
+          fi
+          runner_cidr="${runner_ip}/32"
+          jq -en --arg cidr "$runner_cidr" '
+            $cidr | test("^([0-9]{1,3}\\.){3}[0-9]{1,3}/32$")
+            and (split("/")[0] | split(".") | all(.[]; tonumber <= 255 and (tonumber | tostring) == .))
+          ' >/dev/null
+          instance_json=$(aws lightsail get-instance --region us-east-1 --output json --no-cli-pager \
+            --instance-name "groceries-staging-$STAGING_RUN_ID")
+          jq -e --arg run_id "$STAGING_RUN_ID" --arg ip "$STAGING_IPV4" '
+            .instance
+            | (.tags // [] | group_by(.key)
+              | map(select(length == 1) | .[0] | {key, value}) | from_entries) as $tags
+            | ($tags["groceries-expires-at"] // "") as $expiry
+            | ($expiry | fromdateiso8601) as $deadline
+            | .name == ("groceries-staging-" + $run_id)
+              and .publicIpAddress == $ip and .isStaticIp == false
+              and all(.hardware.disks[]?; .isSystemDisk == true)
+              and $tags["groceries-environment"] == "disposable-staging"
+              and $tags["groceries-run-id"] == $run_id
+              and ($deadline | todateiso8601) == $expiry
+              and .state.name == "running"
+              and $deadline > now
+          ' <<<"$instance_json" >/dev/null
+          firewall_json=$(aws lightsail put-instance-public-ports --region us-east-1 --output json --no-cli-pager \
+            --instance-name "groceries-staging-$STAGING_RUN_ID" --port-infos \
+            "fromPort=22,toPort=22,protocol=tcp,cidrs=$runner_cidr" \
+            'fromPort=80,toPort=80,protocol=tcp,cidrs=0.0.0.0/0' \
+            'fromPort=443,toPort=443,protocol=tcp,cidrs=0.0.0.0/0')
+          jq -e '(.operations // [.operation]) | length > 0 and all(.[]; .status and .status != "Failed")' \
+            <<<"$firewall_json" >/dev/null
+          printf 'SSH ingress on run %s now allows %s for feature tests.\n' "$STAGING_RUN_ID" "$runner_cidr"
       - name: Set up Ruby for the feature runner
         uses: ruby/setup-ruby@4de2ccd529b242d7044892ea3264ac7db149a5a3 # v1.267.0
         with:
@@ -334,6 +371,7 @@ jobs:
           allowed-account-ids: ${{ env.EXPECTED_ACCOUNT_ID }}
           unset-current-credentials: true
       - name: Remove run-scoped DNS and host
+        id: teardown
         if: env.INTERACTIVE != 'true' && env.RUN_ID != ''
         env:
           STAGING_IPV4: ${{ needs.provision.outputs.staging_ipv4 }}
@@ -341,11 +379,88 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends dnsutils jq
-          if [[ -n "$STAGING_IPV4" ]]; then
-            export STAGING_IPV4
-            ops/aws/staging-dns.sh remove "$RUN_ID" || true
+          teardown_notes=()
+          ip=${STAGING_IPV4:-}
+
+          read_dns_ip() {
+            aws route53 list-resource-record-sets --region us-east-1 --output json --no-cli-pager \
+              --hosted-zone-id "$AWS_STAGING_HOSTED_ZONE_ID" \
+              --start-record-name api-staging.groceries-app.com. --start-record-type A --max-items 1 |
+              jq -er --arg name api-staging.groceries-app.com. '
+                .ResourceRecordSets[0]
+                | select(.Name == $name and .Type == "A" and .SetIdentifier == null)
+                | .ResourceRecords[0].Value
+              ' 2>/dev/null || true
+          }
+
+          dns_points_at_host() {
+            local dns_ip=$1
+            [[ -n "$dns_ip" && -n "$ip" && "$dns_ip" == "$ip" ]]
+          }
+
+          if [[ -z "$ip" ]]; then
+            if instance_json=$(aws lightsail get-instance --region us-east-1 --output json --no-cli-pager \
+              --instance-name "groceries-staging-$RUN_ID" 2>&1); then
+              jq -e --arg run_id "$RUN_ID" '
+                .instance
+                | (.tags // [] | group_by(.key)
+                  | map(select(length == 1) | .[0] | {key, value}) | from_entries) as $tags
+                | .name == ("groceries-staging-" + $run_id)
+                  and ($tags["groceries-environment"] == "disposable-staging")
+                  and ($tags["groceries-run-id"] == $run_id)
+                  and (.publicIpAddress // "") != ""
+              ' <<<"$instance_json" >/dev/null
+              ip=$(jq -er '.instance.publicIpAddress' <<<"$instance_json")
+              teardown_notes+=("Resolved host IPv4 ${ip} from Lightsail for teardown.")
+            elif [[ "$instance_json" == *"(NotFoundException)"* ]]; then
+              teardown_notes+=("No Lightsail host remains for run ${RUN_ID}.")
+            else
+              printf '%s\n' "$instance_json" >&2
+              teardown_notes+=("Could not resolve the staging host IPv4 before teardown.")
+              printf 'teardown_ok=false\nteardown_note=%s\n' "${teardown_notes[*]}" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
           fi
-          ops/aws/staging-host.sh delete "$RUN_ID" || true
+
+          if [[ -n "$ip" ]]; then
+            export STAGING_IPV4=$ip
+            dns_ip=$(read_dns_ip || true)
+            if dns_points_at_host "$dns_ip"; then
+              if ops/aws/staging-dns.sh remove "$RUN_ID"; then
+                teardown_notes+=("Removed staging DNS record for ${ip}.")
+              else
+                teardown_notes+=("Failed to remove staging DNS still pointing at ${ip}.")
+                printf 'teardown_ok=false\nteardown_note=%s\n' "${teardown_notes[*]}" >> "$GITHUB_OUTPUT"
+                exit 1
+              fi
+            elif [[ -n "$dns_ip" ]]; then
+              teardown_notes+=("Staging DNS points at ${dns_ip}; leaving the record in place.")
+            else
+              teardown_notes+=("Staging DNS record already absent.")
+            fi
+
+            dns_ip=$(read_dns_ip || true)
+            if dns_points_at_host "$dns_ip"; then
+              teardown_notes+=("Staging DNS still points at ${ip}; refusing host deletion.")
+              printf 'teardown_ok=false\nteardown_note=%s\n' "${teardown_notes[*]}" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+          fi
+
+          if aws lightsail get-instance --region us-east-1 --output json --no-cli-pager \
+            --instance-name "groceries-staging-$RUN_ID" >/dev/null 2>&1; then
+            if ops/aws/staging-host.sh delete "$RUN_ID"; then
+              teardown_notes+=("Deleted Lightsail host for run ${RUN_ID}.")
+            else
+              teardown_notes+=("Failed to delete Lightsail host for run ${RUN_ID}.")
+              printf 'teardown_ok=false\nteardown_note=%s\n' "${teardown_notes[*]}" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+          else
+            teardown_notes+=("Lightsail host for run ${RUN_ID} was already gone.")
+          fi
+
+          printf 'teardown_ok=true\nteardown_note=%s\n' "${teardown_notes[*]}" >> "$GITHUB_OUTPUT"
       - name: Publish run summary
         env:
           RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
@@ -354,6 +469,8 @@ jobs:
           EXPIRY: ${{ needs.provision.outputs.expiry }}
           FEATURES_OUTCOME: ${{ needs.features.outputs.features_outcome }}
           FEATURES_RESULT: ${{ needs.features.result }}
+          TEARDOWN_OK: ${{ steps.teardown.outputs.teardown_ok }}
+          TEARDOWN_NOTE: ${{ steps.teardown.outputs.teardown_note }}
         run: |
           set -euo pipefail
           api_url=https://api-staging.groceries-app.com
@@ -372,6 +489,15 @@ jobs:
           if [[ "$tests" == passed && "$FEATURES_OUTCOME" == failure ]]; then
             tests=failed
           fi
+          if [[ "$INTERACTIVE" == true ]]; then
+            teardown=skipped_interactive
+          elif [[ "$TEARDOWN_OK" == true ]]; then
+            teardown=succeeded
+          elif [[ "$TEARDOWN_OK" == false ]]; then
+            teardown=failed
+          else
+            teardown=not_run
+          fi
           {
             printf '## AWS staging run\n\n'
             printf '| Item | Value |\n| --- | --- |\n'
@@ -381,11 +507,15 @@ jobs:
             printf '| Expires (UTC) | %s |\n' "$EXPIRY"
             printf '| Host | %s |\n' "$host_state"
             printf '| Feature tests | %s |\n' "$tests"
+            printf '| Teardown | %s |\n' "$teardown"
             printf '| Interactive | %s |\n' "$INTERACTIVE"
             if [[ -n "$PROVISION_ERROR" ]]; then
               printf '\n**Provisioning note:** %s\n' "$PROVISION_ERROR"
             fi
+            if [[ -n "$TEARDOWN_NOTE" ]]; then
+              printf '\n**Teardown note:** %s\n' "$TEARDOWN_NOTE"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
-          if [[ "$HOST_READY" != true || "$tests" == failed ]]; then
+          if [[ "$HOST_READY" != true || "$tests" == failed || "$teardown" == failed ]]; then
             exit 1
           fi
