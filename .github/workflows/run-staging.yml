@@ -57,6 +57,7 @@ jobs:
       staging_ipv4: ${{ steps.host.outputs.ip }}
       ssh_host_key: ${{ steps.host.outputs.ssh_host_key }}
       host_ready: ${{ steps.host.outputs.host_ready }}
+      host_created: ${{ steps.host.outputs.host_created }}
       provision_error: ${{ steps.host.outputs.provision_error }}
       local_ssh_configured: ${{ steps.host.outputs.local_ssh_configured }}
     steps:
@@ -121,6 +122,7 @@ jobs:
           EXPIRES_AT: ${{ steps.identity.outputs.expiry }}
           BUNDLE: ${{ inputs.bundle }}
           LOCAL_SSH_IPV4: ${{ inputs.local_ssh_ipv4 }}
+          INTERACTIVE: ${{ inputs.interactive }}
           AWS_STAGING_HOSTED_ZONE_ID: ${{ vars.AWS_STAGING_HOSTED_ZONE_ID }}
         run: |
           set -euo pipefail
@@ -133,6 +135,7 @@ jobs:
           record_name=api-staging.groceries-app.com.
 
           host_ready=false
+          host_created=false
           provision_error=
           ip=
           ssh_host_key=
@@ -140,6 +143,7 @@ jobs:
 
           record_outputs() {
             printf 'host_ready=%s\n' "$host_ready" >> "$GITHUB_OUTPUT"
+            printf 'host_created=%s\n' "$host_created" >> "$GITHUB_OUTPUT"
             printf 'provision_error=%s\n' "${provision_error//$'\n'/ }" >> "$GITHUB_OUTPUT"
             printf 'ip=%s\n' "$ip" >> "$GITHUB_OUTPUT"
             printf 'ssh_host_key=%s\n' "$ssh_host_key" >> "$GITHUB_OUTPUT"
@@ -149,25 +153,57 @@ jobs:
 
           validate_public_ipv4() {
             python3 - "$1" <<'PYTHON'
-import ipaddress
-import sys
+          import ipaddress
+          import sys
 
-try:
-    address = ipaddress.ip_address(sys.argv[1])
-except ValueError:
-    raise SystemExit("not a valid IPv4 address") from None
-if address.version != 4:
-    raise SystemExit("not an IPv4 address")
-if (
-    address.is_private
-    or address.is_loopback
-    or address.is_link_local
-    or address.is_reserved
-    or address.is_multicast
-    or address.is_unspecified
-):
-    raise SystemExit("not a public IPv4 address")
-PYTHON
+          try:
+              address = ipaddress.ip_address(sys.argv[1])
+          except ValueError:
+              raise SystemExit(1)
+          if (
+              address.version != 4
+              or address.is_private
+              or address.is_loopback
+              or address.is_link_local
+              or address.is_reserved
+              or address.is_multicast
+              or address.is_unspecified
+          ):
+              raise SystemExit(1)
+          PYTHON
+          }
+
+          wait_for_lightsail_operations() {
+            local payload=$1 attempt ids id status terminal op
+            ids=$(jq -r '(.operations // [.operation])[]?.id // empty' <<<"$payload")
+            [[ -n "$ids" ]] || return 1
+            while IFS= read -r id; do
+              [[ -n "$id" ]] || continue
+              status=
+              for ((attempt = 0; attempt < 60; attempt++)); do
+                op=$(aws lightsail get-operation --region us-east-1 --output json --no-cli-pager --operation-id "$id")
+                status=$(jq -r '.operation.status' <<<"$op")
+                terminal=$(jq -r '.operation.isTerminal // false' <<<"$op")
+                if [[ "$terminal" == true ]]; then
+                  case "$status" in
+                    Succeeded|Completed) break ;;
+                    *) return 1 ;;
+                  esac
+                fi
+                sleep 3
+              done
+              [[ "$status" == Succeeded || "$status" == Completed ]] || return 1
+            done <<<"$ids"
+          }
+
+          open_ssh_firewall() {
+            local cidr=$1 firewall_json
+            firewall_json=$(aws lightsail put-instance-public-ports --region us-east-1 --output json --no-cli-pager \
+              --instance-name "groceries-staging-$RUN_ID" --port-infos \
+              "fromPort=22,toPort=22,protocol=tcp,cidrs=$cidr" \
+              'fromPort=80,toPort=80,protocol=tcp,cidrs=0.0.0.0/0' \
+              'fromPort=443,toPort=443,protocol=tcp,cidrs=0.0.0.0/0') || return 1
+            wait_for_lightsail_operations "$firewall_json"
           }
 
           read_staging_dns_ipv4() {
@@ -188,41 +224,17 @@ PYTHON
           }
 
           refuse_occupied_staging_hostname() {
-            local dns_ip owner_json owner_ip owner_run expiry
+            local dns_ip
             dns_ip=$(read_staging_dns_ipv4) || {
               provision_error="Could not read api-staging DNS before provisioning."
               exit 1
             }
             [[ "$dns_ip" == __absent__ ]] && return 0
-            validate_public_ipv4 "$dns_ip" || {
-              provision_error="api-staging DNS points at ${dns_ip}, which is not a public IPv4 address."
-              exit 1
-            }
-            owner_json=$(aws lightsail get-instances --region us-east-1 --output json --no-cli-pager |
-              jq -c --arg ip "$dns_ip" '
-                .instances[]
-                | select(.publicIpAddress == $ip)
-                | (.tags // [] | group_by(.key)
-                  | map(select(length == 1) | .[0] | {key, value}) | from_entries) as $tags
-                | {run_id: $tags["groceries-run-id"], environment: $tags["groceries-environment"],
-                  expiry: $tags["groceries-expires-at"], name, ip: .publicIpAddress}
-              ' | head -1)
-            if [[ -z "$owner_json" ]]; then
-              provision_error="api-staging DNS points at ${dns_ip} but no Lightsail instance owns that address. Clear the record or wait for scheduled cleanup before redeploying."
+            if ! validate_public_ipv4 "$dns_ip"; then
+              provision_error="api-staging DNS points at ${dns_ip}, which is not a public IPv4 address. Clear the record or wait for scheduled cleanup before redeploying."
               exit 1
             fi
-            owner_run=$(jq -er '.run_id' <<<"$owner_json")
-            owner_ip=$(jq -er '.ip' <<<"$owner_json")
-            expiry=$(jq -er '.expiry' <<<"$owner_json")
-            if [[ "$(jq -er '.environment' <<<"$owner_json")" != disposable-staging ]]; then
-              provision_error="api-staging DNS points at ${owner_ip}, which is not a disposable staging host."
-              exit 1
-            fi
-            if jq -en --arg expiry "$expiry" '($expiry | fromdateiso8601) > now' >/dev/null; then
-              provision_error="api-staging is in use by run ${owner_run} at ${owner_ip} until ${expiry}. Stop that run, wait for expiry cleanup, or open the existing host in the browser before redeploying. A blind rerun cannot replace the shared hostname."
-              exit 1
-            fi
-            provision_error="api-staging DNS still points at expired run ${owner_run} on ${owner_ip}. Wait for the hourly expiry workflow or remove the host and record before redeploying."
+            provision_error="api-staging DNS already points at ${dns_ip}. Use that host, wait for expiry cleanup, or remove the record before redeploying. A blind rerun cannot replace the shared hostname."
             exit 1
           }
 
@@ -253,31 +265,26 @@ PYTHON
 
           refuse_occupied_staging_hostname
 
-          ssh_ipv4=
-          if [[ -n "$LOCAL_SSH_IPV4" ]]; then
-            if ! validate_public_ipv4 "$LOCAL_SSH_IPV4"; then
-              provision_error="local_ssh_ipv4 must be a routable public IPv4 address."
-              exit 1
-            fi
-            ssh_ipv4=$LOCAL_SSH_IPV4
-            local_ssh_configured=true
-          else
-            if ! runner_ip=$(curl -fsS https://api.ipify.org); then
-              provision_error="Could not resolve the runner public IPv4."
-              exit 1
-            fi
-            if ! validate_public_ipv4 "$runner_ip"; then
-              provision_error="The runner public IPv4 is not a routable address."
-              exit 1
-            fi
-            ssh_ipv4=$runner_ip
+          if [[ -n "$LOCAL_SSH_IPV4" ]] && ! validate_public_ipv4 "$LOCAL_SSH_IPV4"; then
+            provision_error="local_ssh_ipv4 must be a routable public IPv4 address."
+            exit 1
           fi
-          ssh_cidr="${ssh_ipv4}/32"
+
+          if ! runner_ip=$(curl -fsS https://api.ipify.org); then
+            provision_error="Could not resolve the runner public IPv4."
+            exit 1
+          fi
+          if ! validate_public_ipv4 "$runner_ip"; then
+            provision_error="The runner public IPv4 is not a routable address."
+            exit 1
+          fi
+          ssh_cidr="${runner_ip}/32"
 
           if ! metadata=$(ops/aws/staging-host.sh create "$RUN_ID" "$EXPIRES_AT" "$ssh_cidr" "$BUNDLE"); then
             provision_error="Host creation failed for run $RUN_ID."
             exit 1
           fi
+          host_created=true
           ip=$(jq -er '.ip' <<<"$metadata")
           db_name="groceries_staging_${RUN_ID//-/_}"
 
@@ -324,6 +331,15 @@ PYTHON
             provision_error="Missing SSH host pin for run $RUN_ID."
             exit 1
           }
+
+          if [[ "$INTERACTIVE" == true && -n "$LOCAL_SSH_IPV4" ]]; then
+            if ! open_ssh_firewall "${LOCAL_SSH_IPV4}/32"; then
+              provision_error="Opening port 22 to local_ssh_ipv4 failed for run $RUN_ID."
+              exit 1
+            fi
+            local_ssh_configured=true
+          fi
+
           host_ready=true
           provision_error=
 
@@ -342,8 +358,8 @@ PYTHON
       RUN_ID: ${{ needs.provision.outputs.run_id }}
       STAGING_IPV4: ${{ needs.provision.outputs.staging_ipv4 }}
       INTERACTIVE: ${{ inputs.interactive }}
-      RETAIN_HOST: ${{ inputs.interactive == true && needs.provision.outputs.host_ready == 'true' }}
-      SHOULD_TEARDOWN: ${{ needs.provision.outputs.run_id != '' && !(inputs.interactive == true && needs.provision.outputs.host_ready == 'true') }}
+      RETAIN_HOST: ${{ inputs.interactive == true && needs.provision.result == 'success' && needs.provision.outputs.host_ready == 'true' }}
+      SHOULD_TEARDOWN: ${{ needs.provision.outputs.host_created == 'true' && !(inputs.interactive == true && needs.provision.result == 'success' && needs.provision.outputs.host_ready == 'true') }}
     steps:
       - name: Validate deployment role
         if: env.SHOULD_TEARDOWN == 'true'
@@ -474,7 +490,7 @@ PYTHON
           STAGING_IPV4: ${{ needs.provision.outputs.staging_ipv4 }}
           SSH_HOST_KEY: ${{ needs.provision.outputs.ssh_host_key }}
           LOCAL_SSH_CONFIGURED: ${{ needs.provision.outputs.local_ssh_configured }}
-          RETAIN_HOST: ${{ inputs.interactive == true && needs.provision.outputs.host_ready == 'true' }}
+          RETAIN_HOST: ${{ inputs.interactive == true && needs.provision.result == 'success' && needs.provision.outputs.host_ready == 'true' }}
           TEARDOWN_OK: ${{ steps.teardown.outputs.teardown_ok }}
           TEARDOWN_NOTE: ${{ steps.teardown.outputs.teardown_note }}
           WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
