@@ -38,7 +38,8 @@ git -c safe.directory="$source_dir" archive "$commit" -- \
   config/puma.rb config/routes.rb | tar -x -C "$release/app"
 
 export PATH="$release/ruby/bin:$PATH"
-gem install bundler --version "$bundler_version" --no-document --env-shebang
+# Replace the executable from Ruby’s default Bundler with the pinned Bundler wrapper.
+gem install bundler --version "$bundler_version" --no-document --env-shebang --force
 (
   cd "$release/app"
   bundle "_${bundler_version}_" config set --local without "development test"
