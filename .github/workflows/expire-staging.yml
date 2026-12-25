@@ -3,8 +3,11 @@ name: Expire AWS staging runs
 on:
   schedule:
     - cron: "19 * * * *"
+  workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: read
+  id-token: write
 
 concurrency:
   group: expire-aws-staging
