@@ -1,0 +1,170 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: GitHub OIDC access for disposable Groceries staging in us-east-1
+
+Parameters:
+  HostedZoneId:
+    Type: String
+    AllowedPattern: "Z[A-Z0-9]+"
+    Description: ID of the existing public groceries-app.com hosted zone
+
+Resources:
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+
+  StagingDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: groceries-staging-deploy
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GitHubOidcProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: repo:cbrenner04/groceries-service:environment:staging
+      Policies:
+        - PolicyName: deploy-disposable-staging
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: CreateTaggedInstance
+                Effect: Allow
+                Action: lightsail:CreateInstances
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: us-east-1
+                    aws:RequestTag/groceries-environment: disposable-staging
+                  StringLike:
+                    aws:RequestTag/groceries-run-id: "?*"
+                    aws:RequestTag/groceries-expires-at: "?*"
+              - Sid: AuthorizeTaggingOnStagingInstances
+                Effect: Allow
+                Action: lightsail:TagResource
+                Resource: !Sub "arn:${AWS::Partition}:lightsail:us-east-1:${AWS::AccountId}:Instance/*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/groceries-environment: disposable-staging
+                    aws:RequestTag/groceries-environment: disposable-staging
+                  StringLike:
+                    aws:RequestTag/groceries-run-id: "?*"
+                    aws:RequestTag/groceries-expires-at: "?*"
+                  ForAllValues:StringEquals:
+                    aws:TagKeys:
+                      - groceries-environment
+                      - groceries-run-id
+                      - groceries-expires-at
+              - Sid: ManageTaggedInstance
+                Effect: Allow
+                Action:
+                  - lightsail:DeleteInstance
+                  - lightsail:GetInstanceAccessDetails
+                  - lightsail:PutInstancePublicPorts
+                Resource: !Sub "arn:${AWS::Partition}:lightsail:us-east-1:${AWS::AccountId}:Instance/*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/groceries-environment: disposable-staging
+                  StringLike:
+                    aws:ResourceTag/groceries-run-id: "?*"
+                    aws:ResourceTag/groceries-expires-at: "?*"
+              - Sid: ReadInstanceAndOperation
+                Effect: Allow
+                Action:
+                  - lightsail:GetInstance
+                  - lightsail:GetInstanceState
+                  - lightsail:GetOperation
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: us-east-1
+              - Sid: ReadZoneRecords
+                Effect: Allow
+                Action: route53:ListResourceRecordSets
+                Resource: !Sub "arn:${AWS::Partition}:route53:::hostedzone/${HostedZoneId}"
+              - Sid: ChangeStagingAddress
+                Effect: Allow
+                Action: route53:ChangeResourceRecordSets
+                Resource: !Sub "arn:${AWS::Partition}:route53:::hostedzone/${HostedZoneId}"
+                Condition:
+                  ForAllValues:StringEquals:
+                    route53:ChangeResourceRecordSetsNormalizedRecordNames: api-staging.groceries-app.com
+                    route53:ChangeResourceRecordSetsRecordTypes: A
+                    route53:ChangeResourceRecordSetsActions:
+                      - UPSERT
+                      - DELETE
+                  "Null":
+                    route53:ChangeResourceRecordSetsNormalizedRecordNames: "false"
+                    route53:ChangeResourceRecordSetsRecordTypes: "false"
+                    route53:ChangeResourceRecordSetsActions: "false"
+
+  StagingCleanupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: groceries-staging-cleanup
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GitHubOidcProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: repo:cbrenner04/groceries-service:environment:staging-cleanup
+      Policies:
+        - PolicyName: clean-disposable-staging
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: DiscoverInstances
+                Effect: Allow
+                Action:
+                  - lightsail:GetInstance
+                  - lightsail:GetInstances
+                  - lightsail:GetOperation
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: us-east-1
+              - Sid: DeleteTaggedInstance
+                Effect: Allow
+                Action: lightsail:DeleteInstance
+                Resource: !Sub "arn:${AWS::Partition}:lightsail:us-east-1:${AWS::AccountId}:Instance/*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/groceries-environment: disposable-staging
+                  StringLike:
+                    aws:ResourceTag/groceries-run-id: "?*"
+                    aws:ResourceTag/groceries-expires-at: "?*"
+              - Sid: ReadZoneRecords
+                Effect: Allow
+                Action: route53:ListResourceRecordSets
+                Resource: !Sub "arn:${AWS::Partition}:route53:::hostedzone/${HostedZoneId}"
+              - Sid: DeleteStagingAddress
+                Effect: Allow
+                Action: route53:ChangeResourceRecordSets
+                Resource: !Sub "arn:${AWS::Partition}:route53:::hostedzone/${HostedZoneId}"
+                Condition:
+                  ForAllValues:StringEquals:
+                    route53:ChangeResourceRecordSetsNormalizedRecordNames: api-staging.groceries-app.com
+                    route53:ChangeResourceRecordSetsRecordTypes: A
+                    route53:ChangeResourceRecordSetsActions: DELETE
+                  "Null":
+                    route53:ChangeResourceRecordSetsNormalizedRecordNames: "false"
+                    route53:ChangeResourceRecordSetsRecordTypes: "false"
+                    route53:ChangeResourceRecordSetsActions: "false"
+
+Outputs:
+  StagingDeployRoleArn:
+    Value: !GetAtt StagingDeployRole.Arn
+  StagingCleanupRoleArn:
+    Value: !GetAtt StagingCleanupRole.Arn
