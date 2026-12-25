@@ -8,6 +8,96 @@ Parameters:
     Description: ID of the existing public groceries-app.com hosted zone
 
 Resources:
+  StagingTlsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  StagingTlsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StagingTlsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt StagingTlsBucket.Arn
+              - !Sub "${StagingTlsBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  StagingHostKeyBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireStagingHostKeys
+            Status: Enabled
+            Prefix: ssh-host-keys/
+            ExpirationInDays: 1
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  StagingHostKeyBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StagingHostKeyBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt StagingHostKeyBucket.Arn
+              - !Sub "${StagingHostKeyBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          - Effect: Deny
+            Principal: "*"
+            Action: s3:PutObject
+            Resource: !Sub "${StagingHostKeyBucket.Arn}/ssh-host-keys/*"
+            Condition:
+              StringNotEquals:
+                s3:if-none-match: "*"
+          - Effect: Deny
+            Principal: "*"
+            Action: s3:PutObject
+            Resource: !Sub "${StagingHostKeyBucket.Arn}/ssh-host-keys/*"
+            Condition:
+              NumericGreaterThan:
+                s3:signatureAge: 600000
+
   GitHubOidcProvider:
     Type: AWS::IAM::OIDCProvider
     Properties:
@@ -89,6 +179,19 @@ Resources:
                 Effect: Allow
                 Action: route53:ListResourceRecordSets
                 Resource: !Sub "arn:${AWS::Partition}:route53:::hostedzone/${HostedZoneId}"
+              - Sid: FindStagingHostKey
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt StagingHostKeyBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix: ssh-host-keys/*
+              - Sid: RegisterAndReadStagingHostKey
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub "${StagingHostKeyBucket.Arn}/ssh-host-keys/*"
               - Sid: ChangeStagingAddress
                 Effect: Allow
                 Action: route53:ChangeResourceRecordSets
@@ -98,12 +201,29 @@ Resources:
                     route53:ChangeResourceRecordSetsNormalizedRecordNames: api-staging.groceries-app.com
                     route53:ChangeResourceRecordSetsRecordTypes: A
                     route53:ChangeResourceRecordSetsActions:
-                      - UPSERT
+                      - CREATE
                       - DELETE
                   "Null":
                     route53:ChangeResourceRecordSetsNormalizedRecordNames: "false"
                     route53:ChangeResourceRecordSetsRecordTypes: "false"
                     route53:ChangeResourceRecordSetsActions: "false"
+              - Sid: VerifyDnsPropagation
+                Effect: Allow
+                Action: route53:GetChange
+                Resource: !Sub "arn:${AWS::Partition}:route53:::change/*"
+              - Sid: CheckStagingTlsState
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt StagingTlsBucket.Arn
+                Condition:
+                  StringEquals:
+                    s3:prefix: api-staging/caddy-data.tar.gz
+              - Sid: ReadAndSaveStagingTlsState
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub "${StagingTlsBucket.Arn}/api-staging/caddy-data.tar.gz"
 
   StagingCleanupRole:
     Type: AWS::IAM::Role
@@ -164,6 +284,10 @@ Resources:
                     route53:ChangeResourceRecordSetsActions: "false"
 
 Outputs:
+  StagingTlsBucketName:
+    Value: !Ref StagingTlsBucket
+  StagingHostKeyBucketName:
+    Value: !Ref StagingHostKeyBucket
   StagingDeployRoleArn:
     Value: !GetAtt StagingDeployRole.Arn
   StagingCleanupRoleArn:
