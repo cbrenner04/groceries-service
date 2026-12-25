@@ -8,11 +8,14 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 run_id=${1:-}
 ip=${STAGING_IPV4:-}
 bucket=${AWS_STAGING_TLS_BUCKET:-}
+known_hosts=${STAGING_KNOWN_HOSTS_FILE:-}
 key=api-staging/caddy-data.tar.gz
 [[ $# == 1 ]] || fail "Usage: install-staging-proxy.sh RUN_ID"
 [[ "$bucket" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] || fail "Set AWS_STAGING_TLS_BUCKET from the staging access stack."
 [[ "${AWS_STAGING_HOSTED_ZONE_ID:-}" =~ ^Z[A-Z0-9]+$ ]] || fail "Set AWS_STAGING_HOSTED_ZONE_ID."
 read_staging_instance "$run_id" "$ip" false || fail "Could not confirm the staging host."
+[[ -f "$known_hosts" ]] && ssh-keygen -F "$ip" -f "$known_hosts" >/dev/null ||
+  fail "Set STAGING_KNOWN_HOSTS_FILE to the enrolled SSH pin for this run."
 
 umask 077
 work_dir=$(mktemp -d)
@@ -48,18 +51,11 @@ user=$(jq -er --arg ip "$ip" --arg name "groceries-staging-$run_id" '
 ' "$work_dir/access.json")
 jq -er '.accessDetails.privateKey | select(type == "string" and length > 0)' "$work_dir/access.json" >"$work_dir/key"
 jq -er '.accessDetails.certKey | select(type == "string" and length > 0)' "$work_dir/access.json" >"$work_dir/key-cert.pub"
-jq -er --arg ip "$ip" '
-  [.accessDetails.hostKeys[]?
-    | select((.algorithm | test("\\A(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))\\z"))
-      and (.publicKey | test("\\A[A-Za-z0-9+/]+={0,2}\\z")))
-    | [$ip, .algorithm, .publicKey] | join(" ")]
-  | select(length > 0) | .[]
-' "$work_dir/access.json" >"$work_dir/known_hosts"
 rm -- "$work_dir/access.json"
 
 remote() {
   ssh -T -F /dev/null -i "$work_dir/key" -o IdentitiesOnly=yes -o BatchMode=yes \
-    -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$work_dir/known_hosts" \
+    -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known_hosts" -o HostKeyAlgorithms=ssh-ed25519 \
     -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=8 -o ServerAliveInterval=10 \
     -o ServerAliveCountMax=2 "$user@$ip" "$@"
 }
