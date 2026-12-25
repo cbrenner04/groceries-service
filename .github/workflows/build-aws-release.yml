@@ -38,7 +38,7 @@ jobs:
       sha256: ${{ steps.package.outputs.sha256 }}
     steps:
       - name: Check out the build script
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tooling
           sparse-checkout: ops/aws/build-release.sh
@@ -46,7 +46,7 @@ jobs:
           persist-credentials: false
 
       - name: Check out the selected service revision
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.sha }}
           path: service
