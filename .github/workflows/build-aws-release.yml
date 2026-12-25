@@ -1,0 +1,145 @@
+name: Build AWS release
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/build-aws-release.yml
+      - ops/aws/build-release.sh
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git revision to release (defaults to the workflow revision)
+        type: string
+  workflow_call:
+    inputs:
+      ref:
+        description: Git revision to release (defaults to the workflow revision)
+        type: string
+    outputs:
+      artifact_id:
+        description: GitHub Actions artifact ID
+        value: ${{ jobs.build.outputs.artifact_id }}
+      commit:
+        description: Full service commit ID
+        value: ${{ jobs.build.outputs.commit }}
+      sha256:
+        description: SHA-256 of the release tarball
+        value: ${{ jobs.build.outputs.sha256 }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      commit: ${{ steps.revision.outputs.commit }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+    steps:
+      - name: Check out the build script
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: tooling
+          sparse-checkout: ops/aws/build-release.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Check out the selected service revision
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          path: service
+          persist-credentials: false
+
+      - name: Pin the release revision and build tools
+        id: revision
+        working-directory: service
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          ruby=$(<.ruby-version)
+          ruby=${ruby#ruby-}
+          bundler=$(awk '/^BUNDLED WITH$/ { getline; print $1 }' Gemfile.lock)
+          version_pattern='^[0-9]+\.[0-9]+\.[0-9]+$'
+          [[ "$ruby" =~ $version_pattern && "$bundler" =~ $version_pattern ]]
+          printf 'commit=%s\nruby=%s\nbundler=%s\n' "$commit" "$ruby" "$bundler" >> "$GITHUB_OUTPUT"
+
+      - name: Build and package on Ubuntu 24.04 x86-64
+        id: package
+        env:
+          COMMIT: ${{ steps.revision.outputs.commit }}
+          RUBY_VERSION: ${{ steps.revision.outputs.ruby }}
+          BUNDLER_VERSION: ${{ steps.revision.outputs.bundler }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release"
+          docker run --rm --platform linux/amd64 \
+            --volume "$GITHUB_WORKSPACE/service:/source:ro" \
+            --volume "$GITHUB_WORKSPACE/tooling/ops/aws/build-release.sh:/build-release.sh:ro" \
+            --volume "$RUNNER_TEMP/release:/output" \
+            --workdir /source ubuntu:24.04 \
+            bash /build-release.sh "$COMMIT" "$RUBY_VERSION" "$BUNDLER_VERSION" /output
+          read -r sha256 _ < "$RUNNER_TEMP/release/release.tar.gz.sha256"
+          printf 'sha256=%s\n' "$sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the release
+        id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: groceries-service-${{ steps.revision.outputs.commit }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          compression-level: 0
+
+  verify:
+    runs-on: ubuntu-24.04
+    needs: build
+    steps:
+      - name: Download the immutable release by ID
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: ${{ runner.temp }}/release
+
+      - name: Verify on minimal Ubuntu 24.04 x86-64
+        env:
+          COMMIT: ${{ needs.build.outputs.commit }}
+          RELEASE_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          docker run --rm -i --platform linux/amd64 \
+            --volume "$RUNNER_TEMP/release:/artifact:ro" \
+            --env COMMIT --env RELEASE_SHA256 ubuntu:24.04 bash -se <<'BASH'
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates libcrypt1 libffi8 libgmp10 libpq5 libreadline8t64 libssl3t64 libyaml-0-2 zlib1g
+
+          cd /artifact
+          sha256sum --check --strict release.tar.gz.sha256
+          printf '%s  release.tar.gz\n' "$RELEASE_SHA256" | sha256sum --check --strict
+          test "$(cat COMMIT)" = "$COMMIT"
+
+          install_dir=$(mktemp -d)
+          tar -xzf release.tar.gz -C "$install_dir"
+          test "$(cat "$install_dir/COMMIT")" = "$COMMIT"
+          export PATH="$install_dir/ruby/bin:$PATH"
+          cd "$install_dir/app"
+
+          bundle check
+          web_entry=$(sed -n 's/^web: //p' Procfile)
+          read -r -a web_command <<< "$web_entry"
+          test "${#web_command[@]}" -gt 0
+          "${web_command[@]}" --version
+
+          bundle exec ruby -ropenssl -rpsych -rpg -rnokogiri -rbcrypt -rbootsnap -e 'puts RUBY_DESCRIPTION'
+          while IFS= read -r -d '' library; do
+            dependencies=$(ldd "$library")
+            if [[ "$dependencies" == *"not found"* ]]; then
+              printf '%s\n%s\n' "$library" "$dependencies" >&2
+              exit 1
+            fi
+          done < <(find "$install_dir/ruby" -type f -name '*.so' -print0)
+          BASH
