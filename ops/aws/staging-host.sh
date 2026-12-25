@@ -40,7 +40,23 @@ read_instance() {
 }
 
 check_operation() {
-  jq -e '(.operations // [.operation]) | length > 0 and all(.[]; .status and .status != "Failed")' >/dev/null
+  local payload ids id status attempt
+  payload=$(cat)
+  ids=$(jq -r '(.operations // [.operation])[]?.id // empty' <<<"$payload")
+  [[ -n "$ids" ]] || fail "Lightsail response did not include an operation."
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    for ((attempt = 0; attempt < 60; attempt++)); do
+      status=$(aws lightsail get-operation --region us-east-1 --output text --no-cli-pager \
+        --operation-id "$id" --query 'operation.status')
+      case "$status" in
+        Succeeded) break ;;
+        Failed|Error|Canceled|Cancelled) fail "Lightsail operation $id ended with status $status." ;;
+        *) sleep 3 ;;
+      esac
+    done
+    [[ "$status" == Succeeded ]] || fail "Timed out waiting for Lightsail operation $id."
+  done <<<"$ids"
 }
 
 enroll_host_key() {
