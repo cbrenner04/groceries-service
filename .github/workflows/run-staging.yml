@@ -381,21 +381,29 @@ jobs:
           sudo apt-get install -y --no-install-recommends dnsutils jq
           teardown_notes=()
           ip=${STAGING_IPV4:-}
+          record_name=api-staging.groceries-app.com.
 
-          read_dns_ip() {
-            aws route53 list-resource-record-sets --region us-east-1 --output json --no-cli-pager \
-              --hosted-zone-id "$AWS_STAGING_HOSTED_ZONE_ID" \
-              --start-record-name api-staging.groceries-app.com. --start-record-type A --max-items 1 |
-              jq -er --arg name api-staging.groceries-app.com. '
-                .ResourceRecordSets[0]
-                | select(.Name == $name and .Type == "A" and .SetIdentifier == null)
-                | .ResourceRecords[0].Value
-              ' 2>/dev/null || true
+          fail_teardown() {
+            teardown_notes+=("$1")
+            printf 'teardown_ok=false\nteardown_note=%s\n' "$(IFS='; '; echo "${teardown_notes[*]}")" >> "$GITHUB_OUTPUT"
+            exit 1
           }
 
-          dns_points_at_host() {
-            local dns_ip=$1
-            [[ -n "$dns_ip" && -n "$ip" && "$dns_ip" == "$ip" ]]
+          read_staging_dns_ipv4() {
+            local response
+            response=$(aws route53 list-resource-record-sets --region us-east-1 --output json --no-cli-pager \
+              --hosted-zone-id "$AWS_STAGING_HOSTED_ZONE_ID" \
+              --start-record-name "$record_name" --start-record-type A --max-items 1) ||
+              return 1
+            if jq -e --arg name "$record_name" '
+              .ResourceRecordSets[0]
+              | select(.Name == $name and .Type == "A" and (.SetIdentifier // null) == null
+                and (.AliasTarget // null) == null and (.HealthCheckId // null) == null)
+            ' <<<"$response" >/dev/null; then
+              jq -er '.ResourceRecordSets[0].ResourceRecords[0].Value' <<<"$response"
+            else
+              printf '%s\n' __absent__
+            fi
           }
 
           if [[ -z "$ip" ]]; then
@@ -416,52 +424,45 @@ jobs:
               teardown_notes+=("No Lightsail host remains for run ${RUN_ID}.")
             else
               printf '%s\n' "$instance_json" >&2
-              teardown_notes+=("Could not resolve the staging host IPv4 before teardown.")
-              printf 'teardown_ok=false\nteardown_note=%s\n' "${teardown_notes[*]}" >> "$GITHUB_OUTPUT"
-              exit 1
+              fail_teardown "Could not resolve the staging host IPv4 before teardown."
             fi
           fi
 
-          if [[ -n "$ip" ]]; then
+          dns_ip=$(read_staging_dns_ipv4) || fail_teardown "Could not read the staging DNS record before teardown."
+
+          if [[ "$dns_ip" == __absent__ ]]; then
+            teardown_notes+=("Staging DNS record absent.")
+          elif [[ -z "$ip" ]]; then
+            fail_teardown "Staging DNS points at ${dns_ip} but the host IPv4 for this run is unknown."
+          elif [[ "$dns_ip" == "$ip" ]]; then
             export STAGING_IPV4=$ip
-            dns_ip=$(read_dns_ip || true)
-            if dns_points_at_host "$dns_ip"; then
-              if ops/aws/staging-dns.sh remove "$RUN_ID"; then
-                teardown_notes+=("Removed staging DNS record for ${ip}.")
-              else
-                teardown_notes+=("Failed to remove staging DNS still pointing at ${ip}.")
-                printf 'teardown_ok=false\nteardown_note=%s\n' "${teardown_notes[*]}" >> "$GITHUB_OUTPUT"
-                exit 1
-              fi
-            elif [[ -n "$dns_ip" ]]; then
-              teardown_notes+=("Staging DNS points at ${dns_ip}; leaving the record in place.")
+            if ops/aws/staging-dns.sh remove "$RUN_ID"; then
+              teardown_notes+=("Removed staging DNS record for ${ip}.")
             else
-              teardown_notes+=("Staging DNS record already absent.")
+              fail_teardown "Failed to remove staging DNS still pointing at ${ip}."
             fi
-
-            dns_ip=$(read_dns_ip || true)
-            if dns_points_at_host "$dns_ip"; then
-              teardown_notes+=("Staging DNS still points at ${ip}; refusing host deletion.")
-              printf 'teardown_ok=false\nteardown_note=%s\n' "${teardown_notes[*]}" >> "$GITHUB_OUTPUT"
-              exit 1
+            dns_ip=$(read_staging_dns_ipv4) || fail_teardown "Could not confirm staging DNS removal."
+            if [[ "$dns_ip" != __absent__ && "$dns_ip" == "$ip" ]]; then
+              fail_teardown "Staging DNS still points at ${ip} after removal."
             fi
-          fi
-
-          if aws lightsail get-instance --region us-east-1 --output json --no-cli-pager \
-            --instance-name "groceries-staging-$RUN_ID" >/dev/null 2>&1; then
-            if ops/aws/staging-host.sh delete "$RUN_ID"; then
-              teardown_notes+=("Deleted Lightsail host for run ${RUN_ID}.")
+            if [[ "$dns_ip" == __absent__ ]]; then
+              teardown_notes+=("Confirmed staging DNS record is absent.")
             else
-              teardown_notes+=("Failed to delete Lightsail host for run ${RUN_ID}.")
-              printf 'teardown_ok=false\nteardown_note=%s\n' "${teardown_notes[*]}" >> "$GITHUB_OUTPUT"
-              exit 1
+              teardown_notes+=("Staging DNS now points at ${dns_ip}.")
             fi
           else
-            teardown_notes+=("Lightsail host for run ${RUN_ID} was already gone.")
+            teardown_notes+=("Staging DNS points at ${dns_ip}; leaving the record in place.")
           fi
 
-          printf 'teardown_ok=true\nteardown_note=%s\n' "${teardown_notes[*]}" >> "$GITHUB_OUTPUT"
+          if ops/aws/staging-host.sh delete "$RUN_ID"; then
+            teardown_notes+=("Deleted Lightsail host for run ${RUN_ID}.")
+          else
+            fail_teardown "Failed to delete Lightsail host for run ${RUN_ID}."
+          fi
+
+          printf 'teardown_ok=true\nteardown_note=%s\n' "$(IFS='; '; echo "${teardown_notes[*]}")" >> "$GITHUB_OUTPUT"
       - name: Publish run summary
+        if: always()
         env:
           RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
           HOST_READY: ${{ needs.provision.outputs.host_ready }}
