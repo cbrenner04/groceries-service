@@ -236,7 +236,7 @@ jobs:
       STAGING_RUN_ID: ${{ needs.provision.outputs.run_id }}
       STAGING_IPV4: ${{ needs.provision.outputs.staging_ipv4 }}
       STAGING_FRONTEND_URL: https://staging.groceries-app.com
-      GROCERIES_FEATURES_REF: 025fcb9e241786e8da3224dd8efa5a5d572ab300
+      GROCERIES_FEATURES_REF: 18e86bd0d19f88479282c7444997808d7b024686
     outputs:
       features_outcome: ${{ steps.run.outcome }}
     steps:
@@ -320,10 +320,6 @@ jobs:
       - name: Run list creation and sharing examples
         id: run
         working-directory: groceries_features
-        env:
-          RESULTS_URL: ${{ secrets.RESULTS_URL }}
-          RESULTS_USER: ${{ secrets.RESULTS_USER }}
-          RESULTS_PASSWORD: ${{ secrets.RESULTS_PASSWORD }}
         run: |
           set -euo pipefail
           bin/run-aws-staging
