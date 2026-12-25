@@ -31,7 +31,7 @@ def main():
         ExpiresIn=600,
     )
     args.output.write_text(
-        """#!/usr/bin/env bash
+        """#!/bin/bash
 set +x
 set -euo pipefail
 umask 077
@@ -39,19 +39,37 @@ umask 077
 key=/etc/ssh/ssh_host_ed25519_key
 ssh-keygen -A
 printf 'HostKey %s\\n' "$key" >/etc/ssh/sshd_config.d/60-groceries-staging-host-key.conf
+python3 - "$key.pub" <<'PUBLISH_KEY'
+import sys
+import time
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+"""
+        + f"url = {json.dumps(url)}\n"
+        + """
+public_key = Path(sys.argv[1]).read_bytes()
+request = Request(url, data=public_key, headers={"If-None-Match": "*"}, method="PUT")
+for attempt in range(6):
+    try:
+        with urlopen(request, timeout=10):
+            break
+    except HTTPError as error:
+        if error.code == 412:
+            break  # A prior attempt already registered this boot's key.
+        if error.code != 409 and error.code < 500:
+            sys.exit(f"Enrollment upload rejected with HTTP {error.code}.")
+    except (TimeoutError, URLError):
+        pass
+    time.sleep(3)
+else:
+    sys.exit("The staging SSH host-key upload did not succeed.")
+PUBLISH_KEY
+
 install -d -o root -g root -m 0755 /run/sshd
 /usr/sbin/sshd -t
 systemctl reload-or-restart ssh.service
-
-if ! curl -q --silent --fail --connect-timeout 5 --max-time 10 \\
-  --retry 5 --retry-connrefused --retry-max-time 90 \\
-  --header 'If-None-Match: *' --upload-file "$key.pub" --config - >/dev/null <<'CURL_CONFIG'
-"""
-        + f"url = {json.dumps(url)}\n"
-        + """CURL_CONFIG
-then
-  printf 'The staging SSH host-key upload did not succeed.\\n' >&2
-fi
 """,
         encoding="utf-8",
     )
