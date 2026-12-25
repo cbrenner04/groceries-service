@@ -57,7 +57,7 @@ jobs:
       staging_ipv4: ${{ steps.host.outputs.ip }}
       ssh_host_key: ${{ steps.host.outputs.ssh_host_key }}
       host_ready: ${{ steps.host.outputs.host_ready }}
-      host_created: ${{ steps.host.outputs.host_created }}
+      create_attempted: ${{ steps.host.outputs.create_attempted }}
       provision_error: ${{ steps.host.outputs.provision_error }}
       local_ssh_configured: ${{ steps.host.outputs.local_ssh_configured }}
     steps:
@@ -135,7 +135,7 @@ jobs:
           record_name=api-staging.groceries-app.com.
 
           host_ready=false
-          host_created=false
+          create_attempted=false
           provision_error=
           ip=
           ssh_host_key=
@@ -143,7 +143,7 @@ jobs:
 
           record_outputs() {
             printf 'host_ready=%s\n' "$host_ready" >> "$GITHUB_OUTPUT"
-            printf 'host_created=%s\n' "$host_created" >> "$GITHUB_OUTPUT"
+            printf 'create_attempted=%s\n' "$create_attempted" >> "$GITHUB_OUTPUT"
             printf 'provision_error=%s\n' "${provision_error//$'\n'/ }" >> "$GITHUB_OUTPUT"
             printf 'ip=%s\n' "$ip" >> "$GITHUB_OUTPUT"
             printf 'ssh_host_key=%s\n' "$ssh_host_key" >> "$GITHUB_OUTPUT"
@@ -160,39 +160,32 @@ jobs:
               address = ipaddress.ip_address(sys.argv[1])
           except ValueError:
               raise SystemExit(1)
-          if (
-              address.version != 4
-              or address.is_private
-              or address.is_loopback
-              or address.is_link_local
-              or address.is_reserved
-              or address.is_multicast
-              or address.is_unspecified
-          ):
+          if address.version != 4 or not address.is_global:
               raise SystemExit(1)
           PYTHON
           }
 
           wait_for_lightsail_operations() {
-            local payload=$1 attempt ids id status terminal op
+            local payload=$1 attempt ids id status terminal op succeeded
             ids=$(jq -r '(.operations // [.operation])[]?.id // empty' <<<"$payload")
             [[ -n "$ids" ]] || return 1
             while IFS= read -r id; do
               [[ -n "$id" ]] || continue
-              status=
+              succeeded=false
               for ((attempt = 0; attempt < 60; attempt++)); do
                 op=$(aws lightsail get-operation --region us-east-1 --output json --no-cli-pager --operation-id "$id")
                 status=$(jq -r '.operation.status' <<<"$op")
                 terminal=$(jq -r '.operation.isTerminal // false' <<<"$op")
                 if [[ "$terminal" == true ]]; then
                   case "$status" in
-                    Succeeded|Completed) break ;;
+                    Succeeded|Completed) succeeded=true ;;
                     *) return 1 ;;
                   esac
+                  break
                 fi
                 sleep 3
               done
-              [[ "$status" == Succeeded || "$status" == Completed ]] || return 1
+              [[ "$succeeded" == true ]] || return 1
             done <<<"$ids"
           }
 
@@ -280,11 +273,11 @@ jobs:
           fi
           ssh_cidr="${runner_ip}/32"
 
+          create_attempted=true
           if ! metadata=$(ops/aws/staging-host.sh create "$RUN_ID" "$EXPIRES_AT" "$ssh_cidr" "$BUNDLE"); then
             provision_error="Host creation failed for run $RUN_ID."
             exit 1
           fi
-          host_created=true
           ip=$(jq -er '.ip' <<<"$metadata")
           db_name="groceries_staging_${RUN_ID//-/_}"
 
@@ -359,7 +352,7 @@ jobs:
       STAGING_IPV4: ${{ needs.provision.outputs.staging_ipv4 }}
       INTERACTIVE: ${{ inputs.interactive }}
       RETAIN_HOST: ${{ inputs.interactive == true && needs.provision.result == 'success' && needs.provision.outputs.host_ready == 'true' }}
-      SHOULD_TEARDOWN: ${{ needs.provision.outputs.host_created == 'true' && !(inputs.interactive == true && needs.provision.result == 'success' && needs.provision.outputs.host_ready == 'true') }}
+      SHOULD_TEARDOWN: ${{ needs.provision.outputs.create_attempted == 'true' && !(inputs.interactive == true && needs.provision.result == 'success' && needs.provision.outputs.host_ready == 'true') }}
     steps:
       - name: Validate deployment role
         if: env.SHOULD_TEARDOWN == 'true'
@@ -525,6 +518,7 @@ jobs:
             printf '| Expires (UTC) | %s |\n' "$EXPIRY"
             printf '| Host | %s |\n' "$host_state"
             printf '| Teardown | %s |\n' "$teardown"
+            printf '| E2E tests | Local only (not run by Actions) |\n'
             if [[ "$RETAIN_HOST" == true && "$LOCAL_SSH_CONFIGURED" == true ]]; then
               printf '\n### Local feature tests\n\n'
               printf 'This host was retained with SSH open to **local_ssh_ipv4**. From `groceries_features`:\n\n'
