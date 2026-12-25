@@ -8,6 +8,61 @@ Parameters:
     Description: ID of the existing public groceries-app.com hosted zone
 
 Resources:
+  StagingHostKeyBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireStagingHostKeys
+            Status: Enabled
+            Prefix: ssh-host-keys/
+            ExpirationInDays: 1
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  StagingHostKeyBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StagingHostKeyBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt StagingHostKeyBucket.Arn
+              - !Sub "${StagingHostKeyBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          - Effect: Deny
+            Principal: "*"
+            Action: s3:PutObject
+            Resource: !Sub "${StagingHostKeyBucket.Arn}/ssh-host-keys/*"
+            Condition:
+              StringNotEquals:
+                s3:if-none-match: "*"
+          - Effect: Deny
+            Principal: "*"
+            Action: s3:PutObject
+            Resource: !Sub "${StagingHostKeyBucket.Arn}/ssh-host-keys/*"
+            Condition:
+              NumericGreaterThan:
+                s3:signatureAge: 600000
+
   GitHubOidcProvider:
     Type: AWS::IAM::OIDCProvider
     Properties:
@@ -89,6 +144,19 @@ Resources:
                 Effect: Allow
                 Action: route53:ListResourceRecordSets
                 Resource: !Sub "arn:${AWS::Partition}:route53:::hostedzone/${HostedZoneId}"
+              - Sid: FindStagingHostKey
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt StagingHostKeyBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix: ssh-host-keys/*
+              - Sid: RegisterAndReadStagingHostKey
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub "${StagingHostKeyBucket.Arn}/ssh-host-keys/*"
               - Sid: ChangeStagingAddress
                 Effect: Allow
                 Action: route53:ChangeResourceRecordSets
@@ -164,6 +232,8 @@ Resources:
                     route53:ChangeResourceRecordSetsActions: "false"
 
 Outputs:
+  StagingHostKeyBucketName:
+    Value: !Ref StagingHostKeyBucket
   StagingDeployRoleArn:
     Value: !GetAtt StagingDeployRole.Arn
   StagingCleanupRoleArn:
