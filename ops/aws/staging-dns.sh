@@ -66,8 +66,36 @@ change_record() {
     --change-batch "$batch" >/dev/null
 }
 
+wait_for_authoritative_dns() {
+  local zone_name=${record_name#*.} records servers server answer attempt ready
+  records=$(aws_json route53 list-resource-record-sets --hosted-zone-id "$zone_id" \
+    --start-record-name "$zone_name" --start-record-type NS --max-items 1)
+  servers=$(jq -er --arg name "$zone_name" '
+    .ResourceRecordSets[0] | select(.Name == $name and .Type == "NS")
+    | .ResourceRecords[] | .Value | select(test("\\A[a-zA-Z0-9.-]+\\.\\z"))
+  ' <<<"$records") || fail "Could not find the staging zone's authoritative name servers."
+
+  # Route 53 can list a change before the authoritative servers answer for it.
+  for ((attempt = 0; attempt < 30; attempt++)); do
+    ready=true
+    while IFS= read -r server; do
+      if ! answer=$(dig +time=2 +tries=1 +short +norecurse "@$server" "$record_name" A) ||
+        [[ "$answer" != "$ip" ]]; then
+        ready=false
+        break
+      fi
+    done <<<"$servers"
+    if [[ "$ready" == true ]]; then
+      return 0
+    fi
+    sleep 3
+  done
+  fail "Timed out waiting for authoritative DNS for staging run $run_id."
+}
+
 publish_record() {
   local current desired attempt
+  command -v dig >/dev/null || fail "Install dig on the staging runner before publishing DNS."
   current=$(read_record)
   if [[ -z "$current" ]]; then
     desired=$(jq -cn --arg name "$record_name" --arg ip "$ip" \
@@ -80,6 +108,7 @@ publish_record() {
     current=$(read_record)
     if [[ -n "$current" ]]; then
       owns_record "$current" || fail "Staging DNS already points to a different run."
+      wait_for_authoritative_dns
       printf 'Route 53 points to staging run %s.\n' "$run_id"
       return 0
     fi
