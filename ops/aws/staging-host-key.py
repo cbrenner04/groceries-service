@@ -32,10 +32,7 @@ def main():
     )
     args.output.write_text(
         """#!/bin/bash
-set +x
-set -euo pipefail
-umask 077
-
+set -eu
 python3 - <<'PUBLISH_KEY'
 import subprocess
 import tempfile
@@ -79,11 +76,11 @@ for attempt in range(6):
     time.sleep(3)
 else:
     raise SystemExit("The staging SSH host-key upload did not succeed.")
-PUBLISH_KEY
 
-install -d -o root -g root -m 0755 /run/sshd
-/usr/sbin/sshd -t
-systemctl reload-or-restart ssh.service
+Path("/run/sshd").mkdir(mode=0o755, exist_ok=True)
+subprocess.run(["/usr/sbin/sshd", "-t"], check=True)
+subprocess.run(["/usr/bin/systemctl", "reload-or-restart", "ssh.service"], check=True, timeout=20)
+PUBLISH_KEY
 """,
         encoding="utf-8",
     )
