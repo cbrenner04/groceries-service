@@ -1,0 +1,391 @@
+name: Run AWS staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git revision to release and test (defaults to this workflow revision)
+        type: string
+      interactive:
+        description: Keep the host until expiry and skip automatic teardown
+        type: boolean
+        default: false
+      bundle:
+        description: Lightsail bundle for the disposable host
+        type: choice
+        options:
+          - micro_3_0
+          - nano_3_0
+        default: micro_3_0
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: groceries-aws-staging
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-aws-release.yml
+    with:
+      ref: ${{ inputs.ref || github.sha }}
+
+  provision:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: staging
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_STAGING_ROLE_ARN: ${{ vars.AWS_STAGING_ROLE_ARN }}
+      AWS_STAGING_HOSTED_ZONE_ID: ${{ vars.AWS_STAGING_HOSTED_ZONE_ID }}
+      AWS_STAGING_HOST_KEY_BUCKET: ${{ vars.AWS_STAGING_HOST_KEY_BUCKET }}
+      AWS_STAGING_TLS_BUCKET: ${{ vars.AWS_STAGING_TLS_BUCKET }}
+      RELEASE_ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+      RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
+      RELEASE_SHA256: ${{ needs.build.outputs.sha256 }}
+    outputs:
+      run_id: ${{ steps.identity.outputs.run_id }}
+      expiry: ${{ steps.identity.outputs.expiry }}
+      staging_ipv4: ${{ steps.host.outputs.ip }}
+      ssh_host_key: ${{ steps.host.outputs.ssh_host_key }}
+      host_ready: ${{ steps.host.outputs.host_ready }}
+      provision_error: ${{ steps.host.outputs.provision_error }}
+    steps:
+      - name: Validate staging settings
+        id: identity
+        env:
+          INTERACTIVE: ${{ inputs.interactive }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$AWS_STAGING_ROLE_ARN" =~ ^arn:aws:iam::([0-9]{12}):role/groceries-staging-deploy$ ]]; then
+            echo "::error::Set AWS_STAGING_ROLE_ARN to the staging deployment role."
+            exit 1
+          fi
+          echo "EXPECTED_ACCOUNT_ID=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
+          for name in AWS_STAGING_HOSTED_ZONE_ID AWS_STAGING_HOST_KEY_BUCKET AWS_STAGING_TLS_BUCKET; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Set $name on the staging environment."
+              exit 1
+            fi
+          done
+          [[ "$AWS_STAGING_HOSTED_ZONE_ID" =~ ^Z[A-Z0-9]+$ ]]
+          [[ "$AWS_STAGING_HOST_KEY_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
+          [[ "$AWS_STAGING_TLS_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
+          run_id="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if [[ "$INTERACTIVE" == true ]]; then
+            expiry=$(date -u -d '+24 hours' '+%Y-%m-%dT%H:%M:%SZ')
+          else
+            expiry=$(date -u -d '+3 hours' '+%Y-%m-%dT%H:%M:%SZ')
+          fi
+          printf 'run_id=%s\nexpiry=%s\n' "$run_id" "$expiry" >> "$GITHUB_OUTPUT"
+          printf 'Recorded staging run %s expiring at %s\n' "$run_id" "$expiry"
+      - name: Check out trusted AWS automation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Assume staging deployment role through GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: us-east-1
+          role-to-assume: ${{ env.AWS_STAGING_ROLE_ARN }}
+          role-session-name: staging-run-${{ steps.identity.outputs.run_id }}
+          role-duration-seconds: 3600
+          allowed-account-ids: ${{ env.EXPECTED_ACCOUNT_ID }}
+          unset-current-credentials: true
+      - name: Install runner dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dnsutils jq
+          python3 -m pip install --disable-pip-version-check --no-cache-dir --break-system-packages \
+            -r ops/aws/staging-host-requirements.txt
+      - name: Download the selected release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ env.RELEASE_ARTIFACT_ID }}
+          path: ${{ runner.temp }}/release
+      - name: Provision host, bootstrap and publish HTTPS
+        id: host
+        env:
+          RUN_ID: ${{ steps.identity.outputs.run_id }}
+          EXPIRES_AT: ${{ steps.identity.outputs.expiry }}
+          BUNDLE: ${{ inputs.bundle }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/staging-provision"
+          mkdir -p "$work"
+          known_hosts="$work/known-hosts"
+          export STAGING_KNOWN_HOSTS_FILE=$known_hosts
+          artifact="$RUNNER_TEMP/release"
+
+          host_ready=false
+          provision_error=
+          ip=
+          ssh_host_key=
+
+          record_outputs() {
+            printf 'host_ready=%s\n' "$host_ready" >> "$GITHUB_OUTPUT"
+            printf 'provision_error=%s\n' "${provision_error//$'\n'/ }" >> "$GITHUB_OUTPUT"
+            printf 'ip=%s\n' "$ip" >> "$GITHUB_OUTPUT"
+            printf 'ssh_host_key=%s\n' "$ssh_host_key" >> "$GITHUB_OUTPUT"
+          }
+          trap record_outputs EXIT
+
+          load_ssh_credentials() {
+            aws lightsail get-instance-access-details --region us-east-1 --output json --no-cli-pager \
+              --instance-name "groceries-staging-$RUN_ID" --protocol ssh >"$work/access.json"
+            SSH_USER=$(jq -er --arg ip "$ip" --arg name "groceries-staging-$RUN_ID" '
+              .accessDetails
+              | select(.ipAddress == $ip and .instanceName == $name and .protocol == "ssh")
+              | .username | select(test("\\A[a-z_][a-z0-9_-]*\\z"))
+            ' "$work/access.json")
+            jq -er '.accessDetails.privateKey | select(type == "string" and length > 0)' "$work/access.json" >"$work/key"
+            jq -er '.accessDetails.certKey | select(type == "string" and length > 0)' "$work/access.json" >"$work/key-cert.pub"
+            chmod 600 "$work/key"
+            rm -f "$work/access.json"
+          }
+          ssh_remote() {
+            ssh -T -F /dev/null -i "$work/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+              -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known_hosts" -o HostKeyAlgorithms=ssh-ed25519 \
+              -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ServerAliveInterval=10 \
+              -o ServerAliveCountMax=3 "$SSH_USER@$ip" "$@"
+          }
+          scp_remote() {
+            scp -F /dev/null -i "$work/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+              -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known_hosts" -o HostKeyAlgorithms=ssh-ed25519 \
+              -o GlobalKnownHostsFile=/dev/null "$@"
+          }
+
+          if ! runner_ip=$(curl -fsS https://api.ipify.org); then
+            provision_error="Could not resolve the runner public IPv4."
+            exit 1
+          fi
+          runner_cidr="${runner_ip}/32"
+
+          if ! metadata=$(ops/aws/staging-host.sh create "$RUN_ID" "$EXPIRES_AT" "$runner_cidr" "$BUNDLE"); then
+            provision_error="Host creation failed for run $RUN_ID."
+            exit 1
+          fi
+          ip=$(jq -er '.ip' <<<"$metadata")
+          db_name="groceries_staging_${RUN_ID//-/_}"
+
+          load_ssh_credentials
+          remote_dir=$(ssh_remote 'mktemp -d /tmp/groceries-bootstrap.XXXXXXXX')
+          scp_remote "$artifact/release.tar.gz" "$artifact/COMMIT" "$artifact/release.tar.gz.sha256" \
+            "$SSH_USER@$ip:$remote_dir/"
+          for script in bootstrap-host.sh install-release.sh prepare-staging-db.sh staging-mail.sh groceries.service; do
+            scp_remote "ops/aws/$script" "$SSH_USER@$ip:$remote_dir/$script"
+          done
+
+          if ! ssh_remote "sudo -n bash -s -- $remote_dir $db_name $RELEASE_COMMIT $RELEASE_SHA256" <<'HOST'
+          set -euo pipefail
+          remote_dir=$1
+          db_name=$2
+          commit=$3
+          checksum=$4
+          cd "$remote_dir"
+          chmod 0755 bootstrap-host.sh install-release.sh prepare-staging-db.sh staging-mail.sh
+          ./bootstrap-host.sh "$db_name"
+          ./install-release.sh "$remote_dir" "$commit" "$checksum"
+          ./staging-mail.sh
+          HOST
+          then
+            provision_error="Host bootstrap or release install failed for run $RUN_ID."
+            exit 1
+          fi
+
+          if ! aws lightsail get-instance --region us-east-1 --output json --no-cli-pager \
+            --instance-name "groceries-staging-$RUN_ID" |
+            ssh_remote "sudo -n bash -c 'cd $remote_dir && chmod 0755 prepare-staging-db.sh && ./prepare-staging-db.sh $RUN_ID $RELEASE_COMMIT'"; then
+            provision_error="Staging database preparation failed for run $RUN_ID."
+            exit 1
+          fi
+
+          export STAGING_IPV4=$ip
+          if ! ops/aws/install-staging-proxy.sh "$RUN_ID"; then
+            provision_error="HTTPS publication failed for run $RUN_ID."
+            exit 1
+          fi
+
+          ssh_host_key=$(awk -v ip="$ip" '$1 == ip {print $2, $3; exit}' "$known_hosts")
+          [[ -n "$ssh_host_key" ]] || {
+            provision_error="Missing SSH host pin for run $RUN_ID."
+            exit 1
+          }
+          host_ready=true
+          provision_error=
+
+  features:
+    needs: [build, provision]
+    if: needs.provision.outputs.host_ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: staging
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_STAGING_ROLE_ARN: ${{ vars.AWS_STAGING_ROLE_ARN }}
+      STAGING_RUN_ID: ${{ needs.provision.outputs.run_id }}
+      STAGING_IPV4: ${{ needs.provision.outputs.staging_ipv4 }}
+      STAGING_FRONTEND_URL: https://staging.groceries-app.com
+      GROCERIES_FEATURES_REF: 025fcb9e241786e8da3224dd8efa5a5d572ab300
+    outputs:
+      features_outcome: ${{ steps.run.outcome }}
+    steps:
+      - name: Validate deployment role
+        run: |
+          set -euo pipefail
+          if [[ ! "$AWS_STAGING_ROLE_ARN" =~ ^arn:aws:iam::([0-9]{12}):role/groceries-staging-deploy$ ]]; then
+            echo "::error::Set AWS_STAGING_ROLE_ARN to the staging deployment role."
+            exit 1
+          fi
+          echo "EXPECTED_ACCOUNT_ID=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
+          [[ "$STAGING_RUN_ID" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]]
+          [[ -n "$STAGING_IPV4" ]]
+      - name: Check out pinned feature runner
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: cbrenner04/groceries_features
+          ref: ${{ env.GROCERIES_FEATURES_REF }}
+          persist-credentials: false
+          path: groceries_features
+      - name: Assume staging deployment role through GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: us-east-1
+          role-to-assume: ${{ env.AWS_STAGING_ROLE_ARN }}
+          role-session-name: staging-features-${{ env.STAGING_RUN_ID }}
+          role-duration-seconds: 3600
+          allowed-account-ids: ${{ env.EXPECTED_ACCOUNT_ID }}
+          unset-current-credentials: true
+      - name: Recreate SSH known hosts for the tunnel
+        run: |
+          set -euo pipefail
+          umask 077
+          known_hosts="$RUNNER_TEMP/staging-known-hosts"
+          printf '%s %s\n' "$STAGING_IPV4" "${{ needs.provision.outputs.ssh_host_key }}" >"$known_hosts"
+          ssh-keygen -F "$STAGING_IPV4" -f "$known_hosts" >/dev/null
+          echo "STAGING_KNOWN_HOSTS_FILE=$known_hosts" >> "$GITHUB_ENV"
+      - name: Set up Ruby for the feature runner
+        uses: ruby/setup-ruby@4de2ccd529b242d7044892ea3264ac7db149a5a3 # v1.267.0
+        with:
+          working-directory: groceries_features
+          ruby-version: 4.0.7
+          bundler-cache: true
+      - name: Run list creation and sharing examples
+        id: run
+        working-directory: groceries_features
+        env:
+          RESULTS_URL: ${{ secrets.RESULTS_URL }}
+          RESULTS_USER: ${{ secrets.RESULTS_USER }}
+          RESULTS_PASSWORD: ${{ secrets.RESULTS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          bin/run-aws-staging
+
+  finalize:
+    needs: [build, provision, features]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: staging
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_STAGING_ROLE_ARN: ${{ vars.AWS_STAGING_ROLE_ARN }}
+      AWS_STAGING_HOSTED_ZONE_ID: ${{ vars.AWS_STAGING_HOSTED_ZONE_ID }}
+      RUN_ID: ${{ needs.provision.outputs.run_id }}
+      STAGING_IPV4: ${{ needs.provision.outputs.staging_ipv4 }}
+      INTERACTIVE: ${{ inputs.interactive }}
+    steps:
+      - name: Validate deployment role
+        if: env.INTERACTIVE != 'true' && env.RUN_ID != ''
+        run: |
+          set -euo pipefail
+          if [[ ! "$AWS_STAGING_ROLE_ARN" =~ ^arn:aws:iam::([0-9]{12}):role/groceries-staging-deploy$ ]]; then
+            echo "::error::Set AWS_STAGING_ROLE_ARN to the staging deployment role."
+            exit 1
+          fi
+          echo "EXPECTED_ACCOUNT_ID=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
+          [[ "$AWS_STAGING_HOSTED_ZONE_ID" =~ ^Z[A-Z0-9]+$ ]]
+      - name: Check out trusted AWS automation
+        if: env.INTERACTIVE != 'true' && env.RUN_ID != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Assume staging deployment role through GitHub OIDC
+        if: env.INTERACTIVE != 'true' && env.RUN_ID != ''
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: us-east-1
+          role-to-assume: ${{ env.AWS_STAGING_ROLE_ARN }}
+          role-session-name: staging-finalize-${{ env.RUN_ID }}
+          role-duration-seconds: 900
+          allowed-account-ids: ${{ env.EXPECTED_ACCOUNT_ID }}
+          unset-current-credentials: true
+      - name: Remove run-scoped DNS and host
+        if: env.INTERACTIVE != 'true' && env.RUN_ID != ''
+        env:
+          STAGING_IPV4: ${{ needs.provision.outputs.staging_ipv4 }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dnsutils jq
+          if [[ -n "$STAGING_IPV4" ]]; then
+            export STAGING_IPV4
+            ops/aws/staging-dns.sh remove "$RUN_ID" || true
+          fi
+          ops/aws/staging-host.sh delete "$RUN_ID" || true
+      - name: Publish run summary
+        env:
+          RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
+          HOST_READY: ${{ needs.provision.outputs.host_ready }}
+          PROVISION_ERROR: ${{ needs.provision.outputs.provision_error }}
+          EXPIRY: ${{ needs.provision.outputs.expiry }}
+          FEATURES_OUTCOME: ${{ needs.features.outputs.features_outcome }}
+          FEATURES_RESULT: ${{ needs.features.result }}
+        run: |
+          set -euo pipefail
+          api_url=https://api-staging.groceries-app.com
+          if [[ "$HOST_READY" == true ]]; then
+            host_state=ready
+          else
+            host_state=not_ready
+          fi
+          case "$FEATURES_RESULT" in
+            success) tests=passed ;;
+            failure) tests=failed ;;
+            skipped) tests=skipped ;;
+            cancelled) tests=cancelled ;;
+            *) tests=not_run ;;
+          esac
+          if [[ "$tests" == passed && "$FEATURES_OUTCOME" == failure ]]; then
+            tests=failed
+          fi
+          {
+            printf '## AWS staging run\n\n'
+            printf '| Item | Value |\n| --- | --- |\n'
+            printf '| Run ID | `%s` |\n' "$RUN_ID"
+            printf '| Service commit | `%s` |\n' "$RELEASE_COMMIT"
+            printf '| Staging API | %s |\n' "$api_url"
+            printf '| Expires (UTC) | %s |\n' "$EXPIRY"
+            printf '| Host | %s |\n' "$host_state"
+            printf '| Feature tests | %s |\n' "$tests"
+            printf '| Interactive | %s |\n' "$INTERACTIVE"
+            if [[ -n "$PROVISION_ERROR" ]]; then
+              printf '\n**Provisioning note:** %s\n' "$PROVISION_ERROR"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$HOST_READY" != true || "$tests" == failed ]]; then
+            exit 1
+          fi
