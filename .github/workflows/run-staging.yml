@@ -312,7 +312,7 @@ jobs:
             <<<"$firewall_json" >/dev/null
           printf 'SSH ingress on run %s now allows %s for feature tests.\n' "$STAGING_RUN_ID" "$runner_cidr"
       - name: Set up Ruby for the feature runner
-        uses: ruby/setup-ruby@4de2ccd529b242d7044892ea3264ac7db149a5a3 # v1.267.0
+        uses: ruby/setup-ruby@d5126b9b3579e429dd52e51e68624dda2e05be25 # v1.267.0
         with:
           working-directory: groceries_features
           ruby-version: 4.0.7
