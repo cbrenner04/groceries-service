@@ -4,12 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Git revision to release and test (defaults to this workflow revision)
+        description: Git revision to release and deploy (defaults to this workflow revision)
         type: string
       interactive:
         description: Keep the host until expiry and skip automatic teardown
         type: boolean
-        default: false
+        default: true
+      local_ssh_ipv4:
+        description: Your public IPv4 for local SSH and bin/run-aws-staging (opens port 22 to this /32 after provision)
+        type: string
       bundle:
         description: Lightsail bundle for the disposable host
         type: choice
@@ -54,7 +57,9 @@ jobs:
       staging_ipv4: ${{ steps.host.outputs.ip }}
       ssh_host_key: ${{ steps.host.outputs.ssh_host_key }}
       host_ready: ${{ steps.host.outputs.host_ready }}
+      create_attempted: ${{ steps.host.outputs.create_attempted }}
       provision_error: ${{ steps.host.outputs.provision_error }}
+      local_ssh_configured: ${{ steps.host.outputs.local_ssh_configured }}
     steps:
       - name: Validate staging settings
         id: identity
@@ -116,6 +121,9 @@ jobs:
           RUN_ID: ${{ steps.identity.outputs.run_id }}
           EXPIRES_AT: ${{ steps.identity.outputs.expiry }}
           BUNDLE: ${{ inputs.bundle }}
+          LOCAL_SSH_IPV4: ${{ inputs.local_ssh_ipv4 }}
+          INTERACTIVE: ${{ inputs.interactive }}
+          AWS_STAGING_HOSTED_ZONE_ID: ${{ vars.AWS_STAGING_HOSTED_ZONE_ID }}
         run: |
           set -euo pipefail
           umask 077
@@ -124,19 +132,104 @@ jobs:
           known_hosts="$work/known-hosts"
           export STAGING_KNOWN_HOSTS_FILE=$known_hosts
           artifact="$RUNNER_TEMP/release"
+          record_name=api-staging.groceries-app.com.
 
           host_ready=false
+          create_attempted=false
           provision_error=
           ip=
           ssh_host_key=
+          local_ssh_configured=false
 
           record_outputs() {
             printf 'host_ready=%s\n' "$host_ready" >> "$GITHUB_OUTPUT"
+            printf 'create_attempted=%s\n' "$create_attempted" >> "$GITHUB_OUTPUT"
             printf 'provision_error=%s\n' "${provision_error//$'\n'/ }" >> "$GITHUB_OUTPUT"
             printf 'ip=%s\n' "$ip" >> "$GITHUB_OUTPUT"
             printf 'ssh_host_key=%s\n' "$ssh_host_key" >> "$GITHUB_OUTPUT"
+            printf 'local_ssh_configured=%s\n' "$local_ssh_configured" >> "$GITHUB_OUTPUT"
           }
           trap record_outputs EXIT
+
+          validate_public_ipv4() {
+            python3 - "$1" <<'PYTHON'
+          import ipaddress
+          import sys
+
+          try:
+              address = ipaddress.ip_address(sys.argv[1])
+          except ValueError:
+              raise SystemExit(1)
+          if address.version != 4 or not address.is_global:
+              raise SystemExit(1)
+          PYTHON
+          }
+
+          wait_for_lightsail_operations() {
+            local payload=$1 attempt ids id status terminal op succeeded
+            ids=$(jq -r '(.operations // [.operation])[]?.id // empty' <<<"$payload")
+            [[ -n "$ids" ]] || return 1
+            while IFS= read -r id; do
+              [[ -n "$id" ]] || continue
+              succeeded=false
+              for ((attempt = 0; attempt < 60; attempt++)); do
+                op=$(aws lightsail get-operation --region us-east-1 --output json --no-cli-pager --operation-id "$id")
+                status=$(jq -r '.operation.status' <<<"$op")
+                terminal=$(jq -r '.operation.isTerminal // false' <<<"$op")
+                if [[ "$terminal" == true ]]; then
+                  case "$status" in
+                    Succeeded|Completed) succeeded=true ;;
+                    *) return 1 ;;
+                  esac
+                  break
+                fi
+                sleep 3
+              done
+              [[ "$succeeded" == true ]] || return 1
+            done <<<"$ids"
+          }
+
+          open_ssh_firewall() {
+            local cidr=$1 firewall_json
+            firewall_json=$(aws lightsail put-instance-public-ports --region us-east-1 --output json --no-cli-pager \
+              --instance-name "groceries-staging-$RUN_ID" --port-infos \
+              "fromPort=22,toPort=22,protocol=tcp,cidrs=$cidr" \
+              'fromPort=80,toPort=80,protocol=tcp,cidrs=0.0.0.0/0' \
+              'fromPort=443,toPort=443,protocol=tcp,cidrs=0.0.0.0/0') || return 1
+            wait_for_lightsail_operations "$firewall_json"
+          }
+
+          read_staging_dns_ipv4() {
+            local response
+            response=$(aws route53 list-resource-record-sets --region us-east-1 --output json --no-cli-pager \
+              --hosted-zone-id "$AWS_STAGING_HOSTED_ZONE_ID" \
+              --start-record-name "$record_name" --start-record-type A --max-items 1) ||
+              return 1
+            if jq -e --arg name "$record_name" '
+              .ResourceRecordSets[0]
+              | select(.Name == $name and .Type == "A" and (.SetIdentifier // null) == null
+                and (.AliasTarget // null) == null and (.HealthCheckId // null) == null)
+            ' <<<"$response" >/dev/null; then
+              jq -er '.ResourceRecordSets[0].ResourceRecords[0].Value' <<<"$response"
+            else
+              printf '%s\n' __absent__
+            fi
+          }
+
+          refuse_occupied_staging_hostname() {
+            local dns_ip
+            dns_ip=$(read_staging_dns_ipv4) || {
+              provision_error="Could not read api-staging DNS before provisioning."
+              exit 1
+            }
+            [[ "$dns_ip" == __absent__ ]] && return 0
+            if ! validate_public_ipv4 "$dns_ip"; then
+              provision_error="api-staging DNS points at ${dns_ip}, which is not a public IPv4 address. Clear the record or wait for scheduled cleanup before redeploying."
+              exit 1
+            fi
+            provision_error="api-staging DNS already points at ${dns_ip}. Use that host, wait for expiry cleanup, or remove the record before redeploying. A blind rerun cannot replace the shared hostname."
+            exit 1
+          }
 
           load_ssh_credentials() {
             aws lightsail get-instance-access-details --region us-east-1 --output json --no-cli-pager \
@@ -163,13 +256,25 @@ jobs:
               -o GlobalKnownHostsFile=/dev/null "$@"
           }
 
+          refuse_occupied_staging_hostname
+
+          if [[ -n "$LOCAL_SSH_IPV4" ]] && ! validate_public_ipv4 "$LOCAL_SSH_IPV4"; then
+            provision_error="local_ssh_ipv4 must be a routable public IPv4 address."
+            exit 1
+          fi
+
           if ! runner_ip=$(curl -fsS https://api.ipify.org); then
             provision_error="Could not resolve the runner public IPv4."
             exit 1
           fi
-          runner_cidr="${runner_ip}/32"
+          if ! validate_public_ipv4 "$runner_ip"; then
+            provision_error="The runner public IPv4 is not a routable address."
+            exit 1
+          fi
+          ssh_cidr="${runner_ip}/32"
 
-          if ! metadata=$(ops/aws/staging-host.sh create "$RUN_ID" "$EXPIRES_AT" "$runner_cidr" "$BUNDLE"); then
+          create_attempted=true
+          if ! metadata=$(ops/aws/staging-host.sh create "$RUN_ID" "$EXPIRES_AT" "$ssh_cidr" "$BUNDLE"); then
             provision_error="Host creation failed for run $RUN_ID."
             exit 1
           fi
@@ -219,113 +324,20 @@ jobs:
             provision_error="Missing SSH host pin for run $RUN_ID."
             exit 1
           }
+
+          if [[ "$INTERACTIVE" == true && -n "$LOCAL_SSH_IPV4" ]]; then
+            if ! open_ssh_firewall "${LOCAL_SSH_IPV4}/32"; then
+              provision_error="Opening port 22 to local_ssh_ipv4 failed for run $RUN_ID."
+              exit 1
+            fi
+            local_ssh_configured=true
+          fi
+
           host_ready=true
           provision_error=
 
-  features:
-    needs: [build, provision]
-    if: needs.provision.outputs.host_ready == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    environment: staging
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      AWS_STAGING_ROLE_ARN: ${{ vars.AWS_STAGING_ROLE_ARN }}
-      STAGING_RUN_ID: ${{ needs.provision.outputs.run_id }}
-      STAGING_IPV4: ${{ needs.provision.outputs.staging_ipv4 }}
-      STAGING_FRONTEND_URL: https://staging.groceries-app.com
-      GROCERIES_FEATURES_REF: 18e86bd0d19f88479282c7444997808d7b024686
-    outputs:
-      features_outcome: ${{ steps.run.outcome }}
-    steps:
-      - name: Validate deployment role
-        run: |
-          set -euo pipefail
-          if [[ ! "$AWS_STAGING_ROLE_ARN" =~ ^arn:aws:iam::([0-9]{12}):role/groceries-staging-deploy$ ]]; then
-            echo "::error::Set AWS_STAGING_ROLE_ARN to the staging deployment role."
-            exit 1
-          fi
-          echo "EXPECTED_ACCOUNT_ID=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
-          [[ "$STAGING_RUN_ID" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]]
-          [[ -n "$STAGING_IPV4" ]]
-      - name: Check out pinned feature runner
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: cbrenner04/groceries_features
-          ref: ${{ env.GROCERIES_FEATURES_REF }}
-          persist-credentials: false
-          path: groceries_features
-      - name: Assume staging deployment role through GitHub OIDC
-        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
-        with:
-          aws-region: us-east-1
-          role-to-assume: ${{ env.AWS_STAGING_ROLE_ARN }}
-          role-session-name: staging-features-${{ env.STAGING_RUN_ID }}
-          role-duration-seconds: 3600
-          allowed-account-ids: ${{ env.EXPECTED_ACCOUNT_ID }}
-          unset-current-credentials: true
-      - name: Recreate SSH known hosts for the tunnel
-        run: |
-          set -euo pipefail
-          umask 077
-          known_hosts="$RUNNER_TEMP/staging-known-hosts"
-          printf '%s %s\n' "$STAGING_IPV4" "${{ needs.provision.outputs.ssh_host_key }}" >"$known_hosts"
-          ssh-keygen -F "$STAGING_IPV4" -f "$known_hosts" >/dev/null
-          echo "STAGING_KNOWN_HOSTS_FILE=$known_hosts" >> "$GITHUB_ENV"
-      - name: Allow this runner through the staging SSH firewall
-        run: |
-          set -euo pipefail
-          if ! runner_ip=$(curl -fsS https://api.ipify.org); then
-            echo "::error::Could not resolve this runner public IPv4."
-            exit 1
-          fi
-          runner_cidr="${runner_ip}/32"
-          jq -en --arg cidr "$runner_cidr" '
-            $cidr | test("^([0-9]{1,3}\\.){3}[0-9]{1,3}/32$")
-            and (split("/")[0] | split(".") | all(.[]; tonumber <= 255 and (tonumber | tostring) == .))
-          ' >/dev/null
-          instance_json=$(aws lightsail get-instance --region us-east-1 --output json --no-cli-pager \
-            --instance-name "groceries-staging-$STAGING_RUN_ID")
-          jq -e --arg run_id "$STAGING_RUN_ID" --arg ip "$STAGING_IPV4" '
-            .instance
-            | (.tags // [] | group_by(.key)
-              | map(select(length == 1) | .[0] | {key, value}) | from_entries) as $tags
-            | ($tags["groceries-expires-at"] // "") as $expiry
-            | ($expiry | fromdateiso8601) as $deadline
-            | .name == ("groceries-staging-" + $run_id)
-              and .publicIpAddress == $ip and .isStaticIp == false
-              and all(.hardware.disks[]?; .isSystemDisk == true)
-              and $tags["groceries-environment"] == "disposable-staging"
-              and $tags["groceries-run-id"] == $run_id
-              and ($deadline | todateiso8601) == $expiry
-              and .state.name == "running"
-              and $deadline > now
-          ' <<<"$instance_json" >/dev/null
-          firewall_json=$(aws lightsail put-instance-public-ports --region us-east-1 --output json --no-cli-pager \
-            --instance-name "groceries-staging-$STAGING_RUN_ID" --port-infos \
-            "fromPort=22,toPort=22,protocol=tcp,cidrs=$runner_cidr" \
-            'fromPort=80,toPort=80,protocol=tcp,cidrs=0.0.0.0/0' \
-            'fromPort=443,toPort=443,protocol=tcp,cidrs=0.0.0.0/0')
-          jq -e '(.operations // [.operation]) | length > 0 and all(.[]; .status and .status != "Failed")' \
-            <<<"$firewall_json" >/dev/null
-          printf 'SSH ingress on run %s now allows %s for feature tests.\n' "$STAGING_RUN_ID" "$runner_cidr"
-      - name: Set up Ruby for the feature runner
-        uses: ruby/setup-ruby@v1
-        with:
-          working-directory: groceries_features
-          ruby-version: 4.0.7
-          bundler-cache: true
-      - name: Run list creation and sharing examples
-        id: run
-        working-directory: groceries_features
-        run: |
-          set -euo pipefail
-          bin/run-aws-staging
-
   finalize:
-    needs: [build, provision, features]
+    needs: [build, provision]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -339,9 +351,11 @@ jobs:
       RUN_ID: ${{ needs.provision.outputs.run_id }}
       STAGING_IPV4: ${{ needs.provision.outputs.staging_ipv4 }}
       INTERACTIVE: ${{ inputs.interactive }}
+      RETAIN_HOST: ${{ inputs.interactive == true && needs.provision.result == 'success' && needs.provision.outputs.host_ready == 'true' }}
+      SHOULD_TEARDOWN: ${{ needs.provision.outputs.create_attempted == 'true' && !(inputs.interactive == true && needs.provision.result == 'success' && needs.provision.outputs.host_ready == 'true') }}
     steps:
       - name: Validate deployment role
-        if: env.INTERACTIVE != 'true' && env.RUN_ID != ''
+        if: env.SHOULD_TEARDOWN == 'true'
         run: |
           set -euo pipefail
           if [[ ! "$AWS_STAGING_ROLE_ARN" =~ ^arn:aws:iam::([0-9]{12}):role/groceries-staging-deploy$ ]]; then
@@ -351,13 +365,13 @@ jobs:
           echo "EXPECTED_ACCOUNT_ID=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
           [[ "$AWS_STAGING_HOSTED_ZONE_ID" =~ ^Z[A-Z0-9]+$ ]]
       - name: Check out trusted AWS automation
-        if: env.INTERACTIVE != 'true' && env.RUN_ID != ''
+        if: env.SHOULD_TEARDOWN == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - name: Assume staging deployment role through GitHub OIDC
-        if: env.INTERACTIVE != 'true' && env.RUN_ID != ''
+        if: env.SHOULD_TEARDOWN == 'true'
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           aws-region: us-east-1
@@ -368,7 +382,7 @@ jobs:
           unset-current-credentials: true
       - name: Remove run-scoped DNS and host
         id: teardown
-        if: env.INTERACTIVE != 'true' && env.RUN_ID != ''
+        if: always() && env.SHOULD_TEARDOWN == 'true'
         env:
           STAGING_IPV4: ${{ needs.provision.outputs.staging_ipv4 }}
         run: |
@@ -461,51 +475,65 @@ jobs:
         if: always()
         env:
           RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
+          RELEASE_ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+          RELEASE_SHA256: ${{ needs.build.outputs.sha256 }}
           HOST_READY: ${{ needs.provision.outputs.host_ready }}
           PROVISION_ERROR: ${{ needs.provision.outputs.provision_error }}
           EXPIRY: ${{ needs.provision.outputs.expiry }}
-          FEATURES_OUTCOME: ${{ needs.features.outputs.features_outcome }}
-          FEATURES_RESULT: ${{ needs.features.result }}
+          STAGING_IPV4: ${{ needs.provision.outputs.staging_ipv4 }}
+          SSH_HOST_KEY: ${{ needs.provision.outputs.ssh_host_key }}
+          LOCAL_SSH_CONFIGURED: ${{ needs.provision.outputs.local_ssh_configured }}
+          RETAIN_HOST: ${{ inputs.interactive == true && needs.provision.result == 'success' && needs.provision.outputs.host_ready == 'true' }}
           TEARDOWN_OK: ${{ steps.teardown.outputs.teardown_ok }}
           TEARDOWN_NOTE: ${{ steps.teardown.outputs.teardown_note }}
+          WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
           api_url=https://api-staging.groceries-app.com
+          frontend_url=https://staging.groceries-app.com
           if [[ "$HOST_READY" == true ]]; then
             host_state=ready
           else
             host_state=not_ready
           fi
-          case "$FEATURES_RESULT" in
-            success) tests=passed ;;
-            failure) tests=failed ;;
-            skipped) tests=skipped ;;
-            cancelled) tests=cancelled ;;
-            *) tests=not_run ;;
-          esac
-          if [[ "$tests" == passed && "$FEATURES_OUTCOME" == failure ]]; then
-            tests=failed
-          fi
-          if [[ "$INTERACTIVE" == true ]]; then
-            teardown=skipped_interactive
+          if [[ "$RETAIN_HOST" == true ]]; then
+            teardown=retained
           elif [[ "$TEARDOWN_OK" == true ]]; then
-            teardown=succeeded
+            teardown=removed
           elif [[ "$TEARDOWN_OK" == false ]]; then
-            teardown=failed
+            teardown=cleanup_failed
           else
             teardown=not_run
           fi
           {
             printf '## AWS staging run\n\n'
             printf '| Item | Value |\n| --- | --- |\n'
-            printf '| Run ID | `%s` |\n' "$RUN_ID"
+            printf '| Run ID | `%s` (attempt %s) |\n' "$RUN_ID" "$WORKFLOW_RUN_ATTEMPT"
             printf '| Service commit | `%s` |\n' "$RELEASE_COMMIT"
+            printf '| Release artifact ID | `%s` |\n' "$RELEASE_ARTIFACT_ID"
+            printf '| Release SHA-256 | `%s` |\n' "$RELEASE_SHA256"
             printf '| Staging API | %s |\n' "$api_url"
+            printf '| Staging frontend | %s |\n' "$frontend_url"
+            printf '| Host IPv4 | %s |\n' "$STAGING_IPV4"
             printf '| Expires (UTC) | %s |\n' "$EXPIRY"
             printf '| Host | %s |\n' "$host_state"
-            printf '| Feature tests | %s |\n' "$tests"
             printf '| Teardown | %s |\n' "$teardown"
-            printf '| Interactive | %s |\n' "$INTERACTIVE"
+            printf '| E2E tests | Local only (not run by Actions) |\n'
+            if [[ "$RETAIN_HOST" == true && "$LOCAL_SSH_CONFIGURED" == true ]]; then
+              printf '\n### Local feature tests\n\n'
+              printf 'This host was retained with SSH open to **local_ssh_ipv4**. From `groceries_features`:\n\n'
+              printf '1. Write the SSH pin to a private known-hosts file:\n'
+              printf '   `%s %s`\n' "$STAGING_IPV4" "$SSH_HOST_KEY"
+              printf '2. Export `STAGING_RUN_ID=%s`, `STAGING_IPV4=%s`, `STAGING_KNOWN_HOSTS_FILE`, and `STAGING_FRONTEND_URL=%s`.\n' \
+                "$RUN_ID" "$STAGING_IPV4" "$frontend_url"
+              printf '3. Use AWS credentials that can read the disposable host, then run `bin/run-aws-staging`.\n'
+            elif [[ "$RETAIN_HOST" == true ]]; then
+              printf '\n### Browser staging\n\n'
+              printf 'This host was retained for manual testing at %s and %s. Port 22 remains limited to the provisioner /32. For local `bin/run-aws-staging`, authorize your public IPv4 on port 22 for run `%s`, or delete the host and redeploy with **local_ssh_ipv4** set. Do not start a second workflow while this run still owns api-staging.\n' \
+                "$api_url" "$frontend_url" "$RUN_ID"
+            elif [[ "$teardown" == removed ]]; then
+              printf '\nThe disposable host and DNS for this run were removed at the end of the workflow.\n'
+            fi
             if [[ -n "$PROVISION_ERROR" ]]; then
               printf '\n**Provisioning note:** %s\n' "$PROVISION_ERROR"
             fi
@@ -513,6 +541,6 @@ jobs:
               printf '\n**Teardown note:** %s\n' "$TEARDOWN_NOTE"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-          if [[ "$HOST_READY" != true || "$tests" == failed || "$teardown" == failed ]]; then
+          if [[ "$HOST_READY" != true || "$teardown" == cleanup_failed ]]; then
             exit 1
           fi
