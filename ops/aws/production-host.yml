@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: Isolated Groceries production Lightsail host, static IP, DNS and SES SMTP user in us-east-1
 
-# Deploy once as stack groceries-production-host in us-east-1 with CAPABILITY_IAM
+# Deploy once as stack groceries-production-host in us-east-1 with CAPABILITY_NAMED_IAM
 # after reviewing the change set (--no-execute-changeset).
 #
 # Provisioned resources:
@@ -11,6 +11,8 @@ Description: Isolated Groceries production Lightsail host, static IP, DNS and SE
 # - Restricted firewall: TCP 22 to a single operator IPv4 /32, TCP 80/443 public;
 #   PostgreSQL (5432) and Puma (3300) are never publicly exposed
 # - Least-privilege SES SMTP IAM user scoped to groceries-app.com senders
+# - Least-privilege GitHub OIDC IAM role (groceries-production-deploy) scoped to
+#   the protected production environment and this Lightsail instance only
 #
 # After stack creation, record the instance's Ed25519 SSH host public key
 # (/etc/ssh/ssh_host_ed25519_key.pub via Lightsail browser SSH) in a private
@@ -112,6 +114,46 @@ Resources:
                       - no-reply@groceries-app.com
                       - do-not-reply@groceries-app.com
 
+  ProductionDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: groceries-production-deploy
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: repo:cbrenner04/groceries-service:environment:production
+      Policies:
+        - PolicyName: deploy-production-release
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadProductionTarget
+                Effect: Allow
+                Action:
+                  - lightsail:GetInstance
+                  - lightsail:GetInstanceState
+                  - lightsail:GetOperation
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: us-east-1
+              - Sid: AccessAndFirewallProductionHost
+                Effect: Allow
+                Action:
+                  - lightsail:GetInstanceAccessDetails
+                  - lightsail:PutInstancePublicPorts
+                Resource: !GetAtt ProductionInstance.Arn
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/groceries-environment: production
+
 Outputs:
   InstanceName:
     Value: !Ref ProductionInstance
@@ -125,3 +167,5 @@ Outputs:
     Value: api.groceries-app.com
   ProductionSmtpUser:
     Value: !Ref ProductionSmtpUser
+  ProductionDeployRoleArn:
+    Value: !GetAtt ProductionDeployRole.Arn

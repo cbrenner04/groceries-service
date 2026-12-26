@@ -1,0 +1,775 @@
+name: Deploy AWS release
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Deployment target (use disposable-rehearsal before production)
+        type: choice
+        options:
+          - disposable-rehearsal
+          - production
+        default: disposable-rehearsal
+        required: true
+      staging_run_id:
+        description: Staging run ID and attempt from Run AWS staging (for example 51983795968-1)
+        type: string
+        required: true
+      confirm_local_e2e_passed:
+        description: Confirm local E2E passed for this exact staging run, attempt, commit and artifact
+        type: boolean
+        default: false
+        required: true
+      rehearsal_run_id:
+        description: Live disposable staging run ID to target (disposable-rehearsal only)
+        type: string
+        required: false
+      rehearsal_force_failure:
+        description: Force a post-switch readiness failure to verify rollback (disposable-rehearsal only)
+        type: boolean
+        default: false
+        required: false
+
+run-name: Deploy AWS release (${{ inputs.target }} · ${{ inputs.staging_run_id }})
+
+permissions:
+  actions: read
+  contents: read
+  id-token: write
+
+jobs:
+  select-release:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      staging_run_id: ${{ steps.select.outputs.staging_run_id }}
+      run_number: ${{ steps.select.outputs.run_number }}
+      run_attempt: ${{ steps.select.outputs.run_attempt }}
+      service_commit: ${{ steps.select.outputs.service_commit }}
+      release_artifact_id: ${{ steps.select.outputs.release_artifact_id }}
+      release_sha256: ${{ steps.select.outputs.release_sha256 }}
+    steps:
+      - name: Select and verify tested staging artifact
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          TARGET: ${{ inputs.target }}
+          STAGING_RUN_ID: ${{ inputs.staging_run_id }}
+          CONFIRM_LOCAL_E2E: ${{ inputs.confirm_local_e2e_passed }}
+          REHEARSAL_RUN_ID: ${{ inputs.rehearsal_run_id }}
+          REHEARSAL_FORCE_FAILURE: ${{ inputs.rehearsal_force_failure }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          [[ "$CONFIRM_LOCAL_E2E" == true ]] || {
+            echo "::error::Confirm local E2E success for this exact staging run, attempt, commit and artifact before promotion."
+            exit 1
+          }
+          [[ "$STAGING_RUN_ID" =~ ^[1-9][0-9]{0,29}-[1-9][0-9]{0,8}$ && ${#STAGING_RUN_ID} -le 40 ]] || {
+            echo "::error::Use the GitHub run ID and attempt from Run AWS staging, joined by a hyphen."
+            exit 1
+          }
+
+          case "$TARGET" in
+            production)
+              [[ -z "$REHEARSAL_RUN_ID" && "$REHEARSAL_FORCE_FAILURE" != true ]] || {
+                echo "::error::Rehearsal inputs cannot be set when targeting production."
+                exit 1
+              }
+              ;;
+            disposable-rehearsal)
+              [[ "$REHEARSAL_RUN_ID" =~ ^[1-9][0-9]{0,29}-[1-9][0-9]{0,8}$ && ${#REHEARSAL_RUN_ID} -le 40 ]] || {
+                echo "::error::disposable-rehearsal requires a live rehearsal_run_id (run-attempt)."
+                exit 1
+              }
+              ;;
+            *) exit 1 ;;
+          esac
+
+          run_number=${STAGING_RUN_ID%-*}
+          run_attempt=${STAGING_RUN_ID##*-}
+
+          run_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_number/attempts/$run_attempt") || {
+            echo "::error::Could not read staging run $STAGING_RUN_ID."
+            exit 1
+          }
+          jq -e --arg branch "$DEFAULT_BRANCH" --arg run "$run_number" --arg attempt "$run_attempt" '
+            (.id | tostring) == $run
+            and (.run_attempt | tostring) == $attempt
+            and .path == ".github/workflows/run-staging.yml"
+            and .head_branch == $branch
+            and .event == "workflow_dispatch"
+            and .status == "completed"
+            and .conclusion == "success"
+          ' <<<"$run_json" >/dev/null || {
+            echo "::error::Run $STAGING_RUN_ID is not a completed successful default-branch Run AWS staging attempt."
+            exit 1
+          }
+
+          artifacts_json=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run_number/artifacts?per_page=100" |
+            jq -s '{artifacts: (map(.artifacts) | add // [])}')
+          conn_artifact_id=$(jq -er --arg name "staging-connection-$STAGING_RUN_ID" '
+            [.artifacts[] | select(.name == $name)]
+            | select(length == 1 and .[0].expired == false)
+            | .[0].id | tostring
+          ' <<<"$artifacts_json") || {
+            echo "::error::Retained staging connection artifact staging-connection-$STAGING_RUN_ID is missing or expired. Non-retained runs cannot be promoted."
+            exit 1
+          }
+
+          work="$RUNNER_TEMP/select-release"
+          mkdir -p "$work"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$conn_artifact_id/zip" >"$work/connection.zip"
+          python3 - "$work/connection.zip" "$work/staging-connection.json" <<'PYTHON'
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          zip_path, dest = Path(sys.argv[1]), Path(sys.argv[2])
+          with zipfile.ZipFile(zip_path) as archive:
+              if archive.namelist() != ["staging-connection.json"]:
+                  sys.exit("Unexpected contents in staging-connection artifact.")
+              dest.write_bytes(archive.read("staging-connection.json"))
+          PYTHON
+
+          jq -e --arg run_id "$STAGING_RUN_ID" '
+            .run_id == $run_id
+            and (.service_commit | type == "string" and test("^[0-9a-f]{40}$"))
+            and ((.release_artifact_id | tostring) | test("^[1-9][0-9]*$"))
+            and (.release_sha256 | type == "string" and test("^[0-9a-f]{64}$"))
+          ' "$work/staging-connection.json" >/dev/null || {
+            echo "::error::staging-connection-$STAGING_RUN_ID metadata is invalid."
+            exit 1
+          }
+
+          service_commit=$(jq -er '.service_commit' "$work/staging-connection.json")
+          release_artifact_id=$(jq -er '.release_artifact_id | tostring' "$work/staging-connection.json")
+          release_sha256=$(jq -er '.release_sha256' "$work/staging-connection.json")
+          expected_artifact_name="groceries-service-${service_commit}-${run_attempt}"
+
+          release_meta=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$release_artifact_id") || {
+            echo "::error::Release artifact $release_artifact_id could not be read."
+            exit 1
+          }
+          jq -e --arg id "$release_artifact_id" --arg run "$run_number" --arg name "$expected_artifact_name" '
+            (.id | tostring) == $id
+            and .expired == false
+            and (.workflow_run.id | tostring) == $run
+            and .name == $name
+          ' <<<"$release_meta" >/dev/null || {
+            echo "::error::Release artifact $release_artifact_id is expired or does not match run $STAGING_RUN_ID and commit $service_commit."
+            exit 1
+          }
+
+          {
+            printf 'staging_run_id=%s\n' "$STAGING_RUN_ID"
+            printf 'run_number=%s\n' "$run_number"
+            printf 'run_attempt=%s\n' "$run_attempt"
+            printf 'service_commit=%s\n' "$service_commit"
+            printf 'release_artifact_id=%s\n' "$release_artifact_id"
+            printf 'release_sha256=%s\n' "$release_sha256"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            printf '## Selected AWS release\n\n'
+            printf '| Item | Value |\n| --- | --- |\n'
+            printf '| Target | `%s` |\n' "$TARGET"
+            printf '| Staging run ID | `%s` (attempt %s) |\n' "$STAGING_RUN_ID" "$run_attempt"
+            printf '| Service commit | `%s` |\n' "$service_commit"
+            printf '| Release artifact ID | `%s` |\n' "$release_artifact_id"
+            printf '| Release SHA-256 | `%s` |\n' "$release_sha256"
+            printf '| Local E2E confirmed | `%s` |\n' "$CONFIRM_LOCAL_E2E"
+            if [[ "$TARGET" == production ]]; then
+              printf '\nCompare commit, artifact ID and SHA-256 against your local E2E test record before approving the protected `production` deployment.\n'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-rehearsal:
+    needs: select-release
+    if: inputs.target == 'disposable-rehearsal'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: staging
+    concurrency:
+      group: groceries-aws-staging
+      cancel-in-progress: false
+    env:
+      AWS_STAGING_ROLE_ARN: ${{ vars.AWS_STAGING_ROLE_ARN }}
+      STAGING_RUN_ID: ${{ needs.select-release.outputs.staging_run_id }}
+      RUN_NUMBER: ${{ needs.select-release.outputs.run_number }}
+      RUN_ATTEMPT: ${{ needs.select-release.outputs.run_attempt }}
+      RELEASE_COMMIT: ${{ needs.select-release.outputs.service_commit }}
+      RELEASE_ARTIFACT_ID: ${{ needs.select-release.outputs.release_artifact_id }}
+      RELEASE_SHA256: ${{ needs.select-release.outputs.release_sha256 }}
+      REHEARSAL_RUN_ID: ${{ inputs.rehearsal_run_id }}
+      REHEARSAL_FORCE_FAILURE: ${{ inputs.rehearsal_force_failure }}
+    steps:
+      - name: Validate staging deployment role
+        id: role
+        run: |
+          set -euo pipefail
+          if [[ ! "$AWS_STAGING_ROLE_ARN" =~ ^arn:aws:iam::([0-9]{12}):role/groceries-staging-deploy$ ]]; then
+            echo "::error::Set AWS_STAGING_ROLE_ARN to the staging deployment role."
+            exit 1
+          fi
+          printf 'account_id=%s\n' "${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out trusted AWS automation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Assume staging deployment role through GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: us-east-1
+          role-to-assume: ${{ env.AWS_STAGING_ROLE_ARN }}
+          role-session-name: staging-rehearsal-deploy-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 1800
+          allowed-account-ids: ${{ steps.role.outputs.account_id }}
+          unset-current-credentials: true
+
+      - name: Verify artifact and deploy to disposable rehearsal host
+        id: deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+
+          work="$RUNNER_TEMP/rehearsal-deploy"
+          mkdir -p "$work/release"
+          rehearsal_num=${REHEARSAL_RUN_ID%-*}
+          instance_name="groceries-staging-$REHEARSAL_RUN_ID"
+
+          aws_json() {
+            aws "$@" --region us-east-1 --output json --no-cli-pager --cli-connect-timeout 5 --cli-read-timeout 15
+          }
+
+          wait_for_operations() {
+            local ids id op attempt
+            ids=$(jq -er '(.operations // [.operation]) | select(length > 0) | .[].id' <<<"$1") || return 1
+            while IFS= read -r id; do
+              for ((attempt = 0; attempt < 60; attempt++)); do
+                op=$(aws_json lightsail get-operation --operation-id "$id") || return 1
+                if jq -e '.operation.isTerminal == true' <<<"$op" >/dev/null; then
+                  jq -e '.operation.status | IN("Succeeded", "Completed")' <<<"$op" >/dev/null || return 1
+                  break
+                fi
+                sleep 3
+              done
+              ((attempt < 60)) || return 1
+            done <<<"$ids"
+          }
+
+          # Verify the immutable release artifact again before touching the target host.
+          expected_artifact_name="groceries-service-${RELEASE_COMMIT}-${RUN_ATTEMPT}"
+          release_meta=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$RELEASE_ARTIFACT_ID")
+          jq -e --arg id "$RELEASE_ARTIFACT_ID" --arg run "$RUN_NUMBER" --arg name "$expected_artifact_name" '
+            (.id | tostring) == $id and .expired == false and (.workflow_run.id | tostring) == $run and .name == $name
+          ' <<<"$release_meta" >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$RELEASE_ARTIFACT_ID/zip" >"$work/release.zip"
+          python3 - "$work/release.zip" "$work/release" "$RELEASE_COMMIT" "$RELEASE_SHA256" <<'PYTHON'
+          import hashlib
+          import sys
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          zip_path, dest, expected_commit, expected_sha = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+          required = {"COMMIT", "release.tar.gz", "release.tar.gz.sha256"}
+          with zipfile.ZipFile(zip_path) as archive:
+              names = set()
+              for info in archive.infolist():
+                  p = PurePosixPath(info.filename)
+                  if info.is_dir() or p.is_absolute() or ".." in p.parts or len(p.parts) != 1:
+                      sys.exit(f"Unsafe entry in release artifact: {info.filename}")
+                  names.add(info.filename)
+              if names != required:
+                  sys.exit(f"Unexpected release artifact contents: {sorted(names)}")
+              for name in sorted(required):
+                  with archive.open(name) as src, (dest / name).open("wb") as dst:
+                      while chunk := src.read(1024 * 1024):
+                          dst.write(chunk)
+          if (dest / "COMMIT").read_text(encoding="utf-8").strip() != expected_commit:
+              sys.exit("Release artifact COMMIT mismatch.")
+          if (dest / "release.tar.gz.sha256").read_text(encoding="utf-8").strip() != f"{expected_sha}  release.tar.gz":
+              sys.exit("Release artifact release.tar.gz.sha256 mismatch.")
+          digest = hashlib.sha256()
+          with (dest / "release.tar.gz").open("rb") as handle:
+              while chunk := handle.read(1024 * 1024):
+                  digest.update(chunk)
+          if digest.hexdigest() != expected_sha:
+              sys.exit("Downloaded release.tar.gz SHA-256 mismatch.")
+          PYTHON
+
+          # Resolve and verify the live disposable rehearsal host and its pinned SSH host key.
+          rehearsal_att=${REHEARSAL_RUN_ID##*-}
+          rehearsal_run_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$rehearsal_num/attempts/$rehearsal_att")
+          jq -e --arg branch "${{ github.event.repository.default_branch }}" --arg run "$rehearsal_num" --arg att "$rehearsal_att" '
+            (.id | tostring) == $run
+            and (.run_attempt | tostring) == $att
+            and .path == ".github/workflows/run-staging.yml"
+            and .head_branch == $branch
+            and .event == "workflow_dispatch"
+            and .status == "completed"
+            and .conclusion == "success"
+          ' <<<"$rehearsal_run_json" >/dev/null
+          rehearsal_artifacts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$rehearsal_num/artifacts?per_page=100" |
+            jq -s '{artifacts: (map(.artifacts) | add // [])}')
+          conn_id=$(jq -er --arg name "staging-connection-$REHEARSAL_RUN_ID" '
+            [.artifacts[] | select(.name == $name)] | select(length == 1 and .[0].expired == false) | .[0].id | tostring
+          ' <<<"$rehearsal_artifacts")
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$conn_id/zip" >"$work/rehearsal-conn.zip"
+          python3 - "$work/rehearsal-conn.zip" "$work/rehearsal-conn.json" <<'PYTHON'
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              if archive.namelist() != ["staging-connection.json"]:
+                  sys.exit("Unexpected rehearsal connection artifact.")
+              Path(sys.argv[2]).write_bytes(archive.read("staging-connection.json"))
+          PYTHON
+
+          host_ip=$(jq -er --arg run_id "$REHEARSAL_RUN_ID" 'select(.run_id == $run_id) | .ipv4' "$work/rehearsal-conn.json")
+          ssh_host_key=$(jq -er '.ssh_host_key | select(test("^ssh-ed25519 [A-Za-z0-9+/]+={0,2}$"))' "$work/rehearsal-conn.json")
+          printf '%s %s\n' "$host_ip" "$ssh_host_key" >"$work/known-hosts"
+
+          instance_json=$(aws_json lightsail get-instance --instance-name "$instance_name")
+          jq -e --arg name "$instance_name" --arg run_id "$REHEARSAL_RUN_ID" --arg ip "$host_ip" '
+            .instance
+            | (.tags // [] | group_by(.key) | map(select(length == 1) | .[0] | {key, value}) | from_entries) as $tags
+            | .name == $name and .state.name == "running" and .publicIpAddress == $ip and .isStaticIp == false
+              and $tags["groceries-environment"] == "disposable-staging"
+              and $tags["groceries-run-id"] == $run_id
+              and (($tags["groceries-expires-at"] | fromdateiso8601) > now)
+              and all(.hardware.disks[]?; .isSystemDisk == true)
+          ' <<<"$instance_json" >/dev/null
+
+          runner_ip=$(curl -fsS https://api.ipify.org)
+          python3 - "$runner_ip" <<'PYTHON'
+          import ipaddress
+          import sys
+          addr = ipaddress.IPv4Address(sys.argv[1])
+          if not addr.is_global or addr.is_multicast or addr.is_reserved:
+              raise SystemExit(1)
+          PYTHON
+          runner_cidr="${runner_ip}/32"
+
+          original_ports=$(jq -ce '
+            .instance.networking.ports
+            | select(type == "array" and all(.[]; .protocol == "tcp" and .fromPort == .toPort
+                and ((.ipv6Cidrs // []) | length == 0) and ((.cidrListAliases // []) | length == 0))
+              and (map(.fromPort) | sort | IN([80, 443], [22, 80, 443]))
+              and all(.[] | select(.fromPort != 22); .cidrs == ["0.0.0.0/0"]))
+            | map({fromPort, toPort, protocol, cidrs: (.cidrs // [] | sort)})
+            | sort_by(.fromPort)
+          ' <<<"$instance_json")
+          updated_ports=$(jq -ce --arg cidr "$runner_cidr" '
+            (map(select(.fromPort == 22))[0].cidrs // []) as $ssh_cidrs
+            | ([{fromPort: 22, toPort: 22, protocol: "tcp", cidrs: (($ssh_cidrs + [$cidr]) | unique | sort)}]
+                + map(select(.fromPort != 22)))
+            | sort_by(.fromPort)
+          ' <<<"$original_ports")
+
+          firewall_changed=false
+          remote_dir=
+          ssh_user=
+          prior_commit=unknown
+          running_commit=unknown
+          deploy_ok=false
+          firewall_restore_failed=false
+
+          remote() {
+            ssh -T -F /dev/null -i "$work/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+              -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$work/known-hosts" \
+              -o HostKeyAlgorithms=ssh-ed25519 -o GlobalKnownHostsFile=/dev/null \
+              -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+              "$ssh_user@$host_ip" "$@"
+          }
+
+          cleanup() {
+            local rc=$?
+            set +e
+            if [[ -n "$remote_dir" && -n "$ssh_user" && -f "$work/key" ]]; then
+              remote "sudo -n rm -rf -- $remote_dir" >/dev/null 2>&1 || true
+            fi
+            if [[ "$firewall_changed" == true ]]; then
+              if restore_resp=$(aws_json lightsail put-instance-public-ports \
+                --instance-name "$instance_name" --port-infos "$original_ports" 2>&1) &&
+                wait_for_operations "$restore_resp"; then
+                firewall_changed=false
+              else
+                echo "::error::Failed to restore Lightsail firewall on $instance_name."
+                firewall_restore_failed=true
+              fi
+            fi
+            printf 'prior_commit=%s\nrunning_commit=%s\ndeploy_ok=%s\n' \
+              "$prior_commit" "$running_commit" "$deploy_ok" >> "$GITHUB_OUTPUT"
+            if [[ "$firewall_restore_failed" == true ]]; then
+              exit 1
+            fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
+
+          if [[ "$updated_ports" != "$original_ports" ]]; then
+            fw_resp=$(aws_json lightsail put-instance-public-ports \
+              --instance-name "$instance_name" --port-infos "$updated_ports")
+            firewall_changed=true
+            wait_for_operations "$fw_resp"
+          fi
+
+          aws_json lightsail get-instance-access-details --instance-name "$instance_name" --protocol ssh >"$work/access.json"
+          ssh_user=$(jq -er --arg ip "$host_ip" --arg name "$instance_name" '
+            .accessDetails | select(.ipAddress == $ip and .instanceName == $name and .protocol == "ssh")
+            | .username | select(test("\\A[a-z_][a-z0-9_-]*\\z"))
+          ' "$work/access.json")
+          jq -er '.accessDetails.privateKey | select(type == "string" and length > 0)' "$work/access.json" >"$work/key"
+          jq -er '.accessDetails.certKey | select(type == "string" and length > 0)' "$work/access.json" >"$work/key-cert.pub"
+          chmod 600 "$work/key"
+          rm -f -- "$work/access.json"
+
+          remote_dir=$(remote 'sudo -n mktemp -d /run/groceries-deploy.XXXXXXXX')
+          [[ "$remote_dir" =~ ^/run/groceries-deploy\.[A-Za-z0-9]{8}$ ]] || { remote_dir=; exit 1; }
+
+          upload_file() {
+            remote "sudo -n bash -c 'umask 077; cat > $remote_dir/$2'" <"$1"
+          }
+          upload_file "$work/release/release.tar.gz" release.tar.gz
+          upload_file "$work/release/COMMIT" COMMIT
+          upload_file "$work/release/release.tar.gz.sha256" release.tar.gz.sha256
+          upload_file ops/aws/deploy-release.sh deploy-release.sh
+          upload_file ops/aws/groceries.service groceries.service
+          upload_file ops/aws/health-check.sh health-check.sh
+
+          prior_commit=$(remote 'sudo -n cat /opt/groceries/current/COMMIT 2>/dev/null || echo none')
+          extra_flag=()
+          if [[ "$REHEARSAL_FORCE_FAILURE" == true ]]; then
+            extra_flag=(--simulate-readiness-failure)
+          fi
+
+          if remote "sudo -n bash -c 'chmod 0755 $remote_dir/deploy-release.sh $remote_dir/health-check.sh && $remote_dir/deploy-release.sh ${extra_flag[*]:-} $remote_dir $RELEASE_COMMIT $RELEASE_SHA256 $STAGING_RUN_ID $RELEASE_ARTIFACT_ID'"; then
+            deploy_ok=true
+          fi
+          running_commit=$(remote 'sudo -n cat /opt/groceries/current/COMMIT 2>/dev/null || echo none')
+          [[ "$deploy_ok" == true ]]
+
+      - name: Publish rehearsal release summary
+        if: always()
+        env:
+          PRIOR_COMMIT: ${{ steps.deploy.outputs.prior_commit }}
+          RUNNING_COMMIT: ${{ steps.deploy.outputs.running_commit }}
+          DEPLOY_OK: ${{ steps.deploy.outputs.deploy_ok }}
+        run: |
+          set -euo pipefail
+          {
+            printf '## Disposable rehearsal deployment\n\n'
+            printf '| Item | Value |\n| --- | --- |\n'
+            printf '| Target host | `groceries-staging-%s` |\n' "$REHEARSAL_RUN_ID"
+            printf '| Promoted staging run | `%s` (attempt %s) |\n' "$STAGING_RUN_ID" "$RUN_ATTEMPT"
+            printf '| Release artifact ID | `%s` |\n' "$RELEASE_ARTIFACT_ID"
+            printf '| Selected commit | `%s` |\n' "$RELEASE_COMMIT"
+            printf '| Release SHA-256 | `%s` |\n' "$RELEASE_SHA256"
+            printf '| Prior commit | `%s` |\n' "${PRIOR_COMMIT:-unknown}"
+            printf '| Running commit | `%s` |\n' "${RUNNING_COMMIT:-unknown}"
+            printf '| Forced failure | `%s` |\n' "$REHEARSAL_FORCE_FAILURE"
+            printf '| Outcome | `%s` |\n' "$([[ "$DEPLOY_OK" == true ]] && echo succeeded || echo failed_or_rolled_back)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-production:
+    needs: select-release
+    if: inputs.target == 'production'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: production
+    concurrency:
+      group: groceries-aws-production-deploy
+      cancel-in-progress: false
+    env:
+      AWS_PRODUCTION_ROLE_ARN: ${{ vars.AWS_PRODUCTION_ROLE_ARN }}
+      AWS_PRODUCTION_INSTANCE_NAME: ${{ vars.AWS_PRODUCTION_INSTANCE_NAME }}
+      AWS_PRODUCTION_STATIC_IP: ${{ vars.AWS_PRODUCTION_STATIC_IP }}
+      AWS_PRODUCTION_SSH_HOST_KEY: ${{ vars.AWS_PRODUCTION_SSH_HOST_KEY }}
+      STAGING_RUN_ID: ${{ needs.select-release.outputs.staging_run_id }}
+      RUN_NUMBER: ${{ needs.select-release.outputs.run_number }}
+      RUN_ATTEMPT: ${{ needs.select-release.outputs.run_attempt }}
+      RELEASE_COMMIT: ${{ needs.select-release.outputs.service_commit }}
+      RELEASE_ARTIFACT_ID: ${{ needs.select-release.outputs.release_artifact_id }}
+      RELEASE_SHA256: ${{ needs.select-release.outputs.release_sha256 }}
+      REHEARSAL_RUN_ID: ${{ inputs.rehearsal_run_id }}
+      REHEARSAL_FORCE_FAILURE: ${{ inputs.rehearsal_force_failure }}
+    steps:
+      - name: Validate production environment settings
+        id: config
+        run: |
+          set -euo pipefail
+          [[ -z "$REHEARSAL_RUN_ID" && "$REHEARSAL_FORCE_FAILURE" != true ]] || {
+            echo "::error::Rehearsal options are forbidden on production."
+            exit 1
+          }
+          if [[ ! "$AWS_PRODUCTION_ROLE_ARN" =~ ^arn:aws:iam::([0-9]{12}):role/groceries-production-deploy$ ]]; then
+            echo "::error::Set AWS_PRODUCTION_ROLE_ARN on the production environment."
+            exit 1
+          fi
+          printf 'account_id=%s\n' "${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          [[ "$AWS_PRODUCTION_INSTANCE_NAME" =~ ^groceries-production(-[a-z0-9-]+)?$ ]] || {
+            echo "::error::Set AWS_PRODUCTION_INSTANCE_NAME on the production environment."
+            exit 1
+          }
+          python3 - "$AWS_PRODUCTION_STATIC_IP" <<'PYTHON'
+          import ipaddress
+          import sys
+          addr = ipaddress.IPv4Address(sys.argv[1])
+          if not addr.is_global or addr.is_multicast or addr.is_reserved:
+              raise SystemExit(1)
+          PYTHON
+          [[ "$AWS_PRODUCTION_SSH_HOST_KEY" =~ ^ssh-ed25519\ [A-Za-z0-9+/]+={0,2}$ ]] || {
+            echo "::error::Set AWS_PRODUCTION_SSH_HOST_KEY to the pinned Ed25519 host key on the production environment."
+            exit 1
+          }
+
+      - name: Check out trusted AWS automation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Assume production deployment role through GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: us-east-1
+          role-to-assume: ${{ env.AWS_PRODUCTION_ROLE_ARN }}
+          role-session-name: production-deploy-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 1800
+          allowed-account-ids: ${{ steps.config.outputs.account_id }}
+          unset-current-credentials: true
+
+      - name: Verify artifact and activate release on production
+        id: deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+
+          work="$RUNNER_TEMP/production-deploy"
+          mkdir -p "$work/release"
+          instance_name="$AWS_PRODUCTION_INSTANCE_NAME"
+          static_ip="$AWS_PRODUCTION_STATIC_IP"
+          printf '%s %s\n' "$static_ip" "$AWS_PRODUCTION_SSH_HOST_KEY" >"$work/known-hosts"
+
+          aws_json() {
+            aws "$@" --region us-east-1 --output json --no-cli-pager --cli-connect-timeout 5 --cli-read-timeout 15
+          }
+
+          wait_for_operations() {
+            local ids id op attempt
+            ids=$(jq -er '(.operations // [.operation]) | select(length > 0) | .[].id' <<<"$1") || return 1
+            while IFS= read -r id; do
+              for ((attempt = 0; attempt < 60; attempt++)); do
+                op=$(aws_json lightsail get-operation --operation-id "$id") || return 1
+                if jq -e '.operation.isTerminal == true' <<<"$op" >/dev/null; then
+                  jq -e '.operation.status | IN("Succeeded", "Completed")' <<<"$op" >/dev/null || return 1
+                  break
+                fi
+                sleep 3
+              done
+              ((attempt < 60)) || return 1
+            done <<<"$ids"
+          }
+
+          # Re-verify the immutable release artifact by ID, run, attempt, commit and SHA-256 before touching production.
+          expected_artifact_name="groceries-service-${RELEASE_COMMIT}-${RUN_ATTEMPT}"
+          release_meta=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$RELEASE_ARTIFACT_ID")
+          jq -e --arg id "$RELEASE_ARTIFACT_ID" --arg run "$RUN_NUMBER" --arg name "$expected_artifact_name" '
+            (.id | tostring) == $id and .expired == false and (.workflow_run.id | tostring) == $run and .name == $name
+          ' <<<"$release_meta" >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$RELEASE_ARTIFACT_ID/zip" >"$work/release.zip"
+          python3 - "$work/release.zip" "$work/release" "$RELEASE_COMMIT" "$RELEASE_SHA256" <<'PYTHON'
+          import hashlib
+          import sys
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          zip_path, dest, expected_commit, expected_sha = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+          required = {"COMMIT", "release.tar.gz", "release.tar.gz.sha256"}
+          with zipfile.ZipFile(zip_path) as archive:
+              names = set()
+              for info in archive.infolist():
+                  p = PurePosixPath(info.filename)
+                  if info.is_dir() or p.is_absolute() or ".." in p.parts or len(p.parts) != 1:
+                      sys.exit(f"Unsafe entry in release artifact: {info.filename}")
+                  names.add(info.filename)
+              if names != required:
+                  sys.exit(f"Unexpected release artifact contents: {sorted(names)}")
+              for name in sorted(required):
+                  with archive.open(name) as src, (dest / name).open("wb") as dst:
+                      while chunk := src.read(1024 * 1024):
+                          dst.write(chunk)
+          if (dest / "COMMIT").read_text(encoding="utf-8").strip() != expected_commit:
+              sys.exit("Release artifact COMMIT mismatch.")
+          if (dest / "release.tar.gz.sha256").read_text(encoding="utf-8").strip() != f"{expected_sha}  release.tar.gz":
+              sys.exit("Release artifact release.tar.gz.sha256 mismatch.")
+          digest = hashlib.sha256()
+          with (dest / "release.tar.gz").open("rb") as handle:
+              while chunk := handle.read(1024 * 1024):
+                  digest.update(chunk)
+          if digest.hexdigest() != expected_sha:
+              sys.exit("Downloaded release.tar.gz SHA-256 mismatch.")
+          PYTHON
+
+          instance_json=$(aws_json lightsail get-instance --instance-name "$instance_name")
+          jq -e --arg name "$instance_name" --arg ip "$static_ip" '
+            .instance
+            | (.tags // [] | group_by(.key) | map(select(length == 1) | .[0] | {key, value}) | from_entries) as $tags
+            | .name == $name
+              and .state.name == "running"
+              and .blueprintId == "ubuntu_24_04"
+              and .bundleId == "micro_3_0"
+              and .isStaticIp == true
+              and .publicIpAddress == $ip
+              and $tags["groceries-environment"] == "production"
+              and ($tags["groceries-run-id"] == null)
+              and ($tags["groceries-expires-at"] == null)
+          ' <<<"$instance_json" >/dev/null
+
+          original_ports=$(jq -ce '
+            .instance.networking.ports
+            | select(type == "array"
+              and (map(.fromPort) | sort) == [22, 80, 443]
+              and all(.[]; .protocol == "tcp" and .fromPort == .toPort
+                and ((.ipv6Cidrs // []) | length == 0) and ((.cidrListAliases // []) | length == 0)
+                and (
+                  if .fromPort == 22 then
+                    (.cidrs | length >= 1)
+                    and all(.cidrs[]; test("^([0-9]{1,3}\\.){3}[0-9]{1,3}/32$") and . != "0.0.0.0/0")
+                  else
+                    .cidrs == ["0.0.0.0/0"]
+                  end
+                )))
+            | map({fromPort, toPort, protocol, cidrs: (.cidrs // [] | sort)})
+            | sort_by(.fromPort)
+          ' <<<"$instance_json")
+
+          runner_ip=$(curl -fsS https://api.ipify.org)
+          python3 - "$runner_ip" <<'PYTHON'
+          import ipaddress
+          import sys
+          addr = ipaddress.IPv4Address(sys.argv[1])
+          if not addr.is_global or addr.is_multicast or addr.is_reserved:
+              raise SystemExit(1)
+          PYTHON
+          runner_cidr="${runner_ip}/32"
+
+          updated_ports=$(jq -ce --arg cidr "$runner_cidr" '
+            (map(select(.fromPort == 22))[0].cidrs) as $ssh_cidrs
+            | ([{fromPort: 22, toPort: 22, protocol: "tcp", cidrs: (($ssh_cidrs + [$cidr]) | unique | sort)}]
+                + map(select(.fromPort != 22)))
+            | sort_by(.fromPort)
+          ' <<<"$original_ports")
+
+          firewall_changed=false
+          remote_dir=
+          ssh_user=
+          prior_commit=unknown
+          running_commit=unknown
+          deploy_ok=false
+          firewall_restore_failed=false
+
+          remote() {
+            ssh -T -F /dev/null -i "$work/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+              -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$work/known-hosts" \
+              -o HostKeyAlgorithms=ssh-ed25519 -o GlobalKnownHostsFile=/dev/null \
+              -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+              "$ssh_user@$static_ip" "$@"
+          }
+
+          cleanup() {
+            local rc=$?
+            set +e
+            if [[ -n "$remote_dir" && -n "$ssh_user" && -f "$work/key" ]]; then
+              remote "sudo -n rm -rf -- $remote_dir" >/dev/null 2>&1 || true
+            fi
+            if [[ "$firewall_changed" == true ]]; then
+              if restore_resp=$(aws_json lightsail put-instance-public-ports \
+                --instance-name "$instance_name" --port-infos "$original_ports" 2>&1) &&
+                wait_for_operations "$restore_resp"; then
+                firewall_changed=false
+              else
+                echo "::error::Failed to restore Lightsail firewall on $instance_name."
+                firewall_restore_failed=true
+              fi
+            fi
+            printf 'prior_commit=%s\nrunning_commit=%s\ndeploy_ok=%s\n' \
+              "$prior_commit" "$running_commit" "$deploy_ok" >> "$GITHUB_OUTPUT"
+            if [[ "$firewall_restore_failed" == true ]]; then
+              exit 1
+            fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
+
+          if [[ "$updated_ports" != "$original_ports" ]]; then
+            fw_resp=$(aws_json lightsail put-instance-public-ports \
+              --instance-name "$instance_name" --port-infos "$updated_ports")
+            firewall_changed=true
+            wait_for_operations "$fw_resp"
+          fi
+
+          aws_json lightsail get-instance-access-details --instance-name "$instance_name" --protocol ssh >"$work/access.json"
+          ssh_user=$(jq -er --arg ip "$static_ip" --arg name "$instance_name" '
+            .accessDetails | select(.ipAddress == $ip and .instanceName == $name and .protocol == "ssh")
+            | .username | select(test("\\A[a-z_][a-z0-9_-]*\\z"))
+          ' "$work/access.json")
+          jq -er '.accessDetails.privateKey | select(type == "string" and length > 0)' "$work/access.json" >"$work/key"
+          jq -er '.accessDetails.certKey | select(type == "string" and length > 0)' "$work/access.json" >"$work/key-cert.pub"
+          chmod 600 "$work/key"
+          rm -f -- "$work/access.json"
+
+          remote_dir=$(remote 'sudo -n mktemp -d /run/groceries-deploy.XXXXXXXX')
+          [[ "$remote_dir" =~ ^/run/groceries-deploy\.[A-Za-z0-9]{8}$ ]] || { remote_dir=; exit 1; }
+
+          upload_file() {
+            remote "sudo -n bash -c 'umask 077; cat > $remote_dir/$2'" <"$1"
+          }
+          upload_file "$work/release/release.tar.gz" release.tar.gz
+          upload_file "$work/release/COMMIT" COMMIT
+          upload_file "$work/release/release.tar.gz.sha256" release.tar.gz.sha256
+          upload_file ops/aws/deploy-release.sh deploy-release.sh
+          upload_file ops/aws/groceries.service groceries.service
+          upload_file ops/aws/health-check.sh health-check.sh
+
+          prior_commit=$(remote 'sudo -n cat /opt/groceries/current/COMMIT 2>/dev/null || echo none')
+          if remote "sudo -n bash -c 'chmod 0755 $remote_dir/deploy-release.sh $remote_dir/health-check.sh && $remote_dir/deploy-release.sh $remote_dir $RELEASE_COMMIT $RELEASE_SHA256 $STAGING_RUN_ID $RELEASE_ARTIFACT_ID'"; then
+            deploy_ok=true
+          fi
+          running_commit=$(remote 'sudo -n cat /opt/groceries/current/COMMIT 2>/dev/null || echo none')
+          [[ "$deploy_ok" == true ]]
+
+      - name: Publish production release summary
+        if: always()
+        env:
+          PRIOR_COMMIT: ${{ steps.deploy.outputs.prior_commit }}
+          RUNNING_COMMIT: ${{ steps.deploy.outputs.running_commit }}
+          DEPLOY_OK: ${{ steps.deploy.outputs.deploy_ok }}
+        run: |
+          set -euo pipefail
+          {
+            printf '## Production AWS release\n\n'
+            printf '| Item | Value |\n| --- | --- |\n'
+            printf '| Target host | `%s` (`%s`) |\n' "$AWS_PRODUCTION_INSTANCE_NAME" "$AWS_PRODUCTION_STATIC_IP"
+            printf '| Promoted staging run | `%s` (attempt %s) |\n' "$STAGING_RUN_ID" "$RUN_ATTEMPT"
+            printf '| Release artifact ID | `%s` |\n' "$RELEASE_ARTIFACT_ID"
+            printf '| Selected commit | `%s` |\n' "$RELEASE_COMMIT"
+            printf '| Release SHA-256 | `%s` |\n' "$RELEASE_SHA256"
+            printf '| Prior commit | `%s` |\n' "${PRIOR_COMMIT:-unknown}"
+            printf '| Running commit | `%s` |\n' "${RUNNING_COMMIT:-unknown}"
+            printf '| Outcome | `%s` |\n' "$([[ "$DEPLOY_OK" == true ]] && echo succeeded || echo failed_or_rolled_back)"
+          } >> "$GITHUB_STEP_SUMMARY"
