@@ -1,0 +1,301 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Groceries Lightsail and application monitoring in us-east-1
+
+# Use a separate groceries-monitoring-* stack for each host. For the disposable
+# staging trial, select the exact retained run, check its tags and expiry, and
+# install using the run's enrolled SSH host key. Leave a cleanup window before
+# the run expires. Create this stack with notifications disabled. Leave
+# InstanceName empty until staging is ready, then set it to the verified host.
+# To replace a host, first clear InstanceName while notifications are disabled.
+#
+# Confirm the SNS subscription in the operator inbox. Confirm the regional
+# Lightsail email contact separately before enabling Lightsail notifications.
+# Create one key for the stack's SenderUser. Transfer it as the default AWS
+# credentials profile in a root-owned 0600 file over pinned SSH, install the
+# monitor, and remove the input copy. The host can write only its log stream.
+#
+# Wait for live heartbeats and an OK heartbeat alarm, then enable notifications.
+# With staging email unavailable, stop Puma, wait for the heartbeat alarm email,
+# restart Puma and verify the OK email. Exercise repeated 5xx, SMTP failure and
+# a failed staging backup unit with synthetic fixtures. Check the event types
+# and alarm history, and confirm no synthetic private markers reach CloudWatch.
+# Use Lightsail's alarm test for the separate platform notification.
+#
+# Disable notifications and wait for the change to apply before expected
+# teardown. Save redacted results, revoke the sender key and delete this stack
+# (including the log group and alarms) before stopping the disposable run.
+Parameters:
+  InstanceName:
+    Type: String
+    Default: ""
+    AllowedPattern: "([a-zA-Z0-9][a-zA-Z0-9_-]*[a-zA-Z0-9])?"
+    Description: Existing Lightsail instance name. Leave empty while preparing monitoring resources.
+  OperatorEmail:
+    Type: String
+    NoEcho: true
+    AllowedPattern: "[^@\\s]+@[^@\\s]+"
+    Description: Operator inbox that confirms the SNS subscription
+  Notifications:
+    Type: String
+    Default: "disabled"
+    AllowedValues: ["disabled", "enabled"]
+  LightsailContact:
+    Type: String
+    Default: "disabled"
+    AllowedValues: ["disabled", "confirmed"]
+    Description: Set to confirmed once the regional Lightsail email contact is verified
+  MonitorSesDelivery:
+    Type: String
+    Default: "disabled"
+    AllowedValues: ["disabled", "enabled"]
+    Description: Enable on the production stack that uses the groceries-transactional SES configuration set
+
+Conditions:
+  MonitorHost: !Not [!Equals [!Ref InstanceName, ""]]
+  Notify: !Equals [!Ref Notifications, "enabled"]
+  NotifyLightsail: !And [!Condition Notify, !Equals [!Ref LightsailContact, "confirmed"]]
+  WatchSesDelivery: !Equals [!Ref MonitorSesDelivery, "enabled"]
+
+Resources:
+  Events:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/groceries/monitoring/${AWS::StackName}"
+      RetentionInDays: 14
+  HostStream:
+    Type: AWS::Logs::LogStream
+    Properties:
+      LogGroupName: !Ref Events
+      LogStreamName: host
+  SenderUser:
+    Type: AWS::IAM::User
+    Properties:
+      Path: /groceries/monitoring/
+      Policies:
+        - PolicyName: write-monitoring-stream
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${Events}:log-stream:${HostStream}"
+  OperatorAlerts:
+    Type: AWS::SNS::Topic
+  OperatorSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref OperatorAlerts
+      Protocol: email
+      Endpoint: !Ref OperatorEmail
+  OperatorAlertsPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref OperatorAlerts]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref OperatorAlerts
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${AWS::StackName}-*"
+
+  HostStatus:
+    Type: AWS::Lightsail::Alarm
+    Condition: MonitorHost
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-host-status"
+      MonitoredResourceName: !Ref InstanceName
+      MetricName: StatusCheckFailed
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 0
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      TreatMissingData: notBreaching
+      ContactProtocols: !If [NotifyLightsail, ["Email"], !Ref AWS::NoValue]
+      NotificationEnabled: !If [NotifyLightsail, true, false]
+      NotificationTriggers: !If [NotifyLightsail, ["ALARM", "OK"], !Ref AWS::NoValue]
+
+  HeartbeatMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref Events
+      FilterPattern: '{ $.event = "heartbeat" }'
+      MetricTransformations:
+        - MetricNamespace: !Ref AWS::StackName
+          MetricName: Heartbeat
+          MetricValue: "1"
+  ServerErrorMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref Events
+      FilterPattern: '{ $.event = "server_error" }'
+      MetricTransformations:
+        - MetricNamespace: !Ref AWS::StackName
+          MetricName: ServerError
+          MetricValue: "1"
+  RailsExceptionMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref Events
+      FilterPattern: '{ $.event = "rails_exception" }'
+      MetricTransformations:
+        - MetricNamespace: !Ref AWS::StackName
+          MetricName: RailsException
+          MetricValue: "1"
+  MailFailureMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref Events
+      FilterPattern: '{ $.event = "mail_failure" }'
+      MetricTransformations:
+        - MetricNamespace: !Ref AWS::StackName
+          MetricName: MailFailure
+          MetricValue: "1"
+  BackupFailureMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref Events
+      FilterPattern: '{ $.event = "backup_failure" }'
+      MetricTransformations:
+        - MetricNamespace: !Ref AWS::StackName
+          MetricName: BackupFailure
+          MetricValue: "1"
+
+  MissingHeartbeat:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn: [HeartbeatMetric, OperatorAlertsPolicy]
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-missing-heartbeat"
+      AlarmDescription: Check Lightsail instance status, Puma, PostgreSQL and the journal sender.
+      ActionsEnabled: !If [Notify, true, false]
+      AlarmActions: [!Ref OperatorAlerts]
+      OKActions: [!Ref OperatorAlerts]
+      Namespace: !Ref AWS::StackName
+      MetricName: Heartbeat
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 4
+      EvaluationWindow:
+        WallClockWindow:
+          Timezone: UTC
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+  RepeatedApplicationErrors:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn: [ServerErrorMetric, RailsExceptionMetric, OperatorAlertsPolicy]
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-application-errors"
+      AlarmDescription: Check redacted Rails exception frames and 5xx events for this host.
+      ActionsEnabled: !If [Notify, true, false]
+      AlarmActions: [!Ref OperatorAlerts]
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Metrics:
+        - Id: errors
+          Expression: MAX([server,exception])
+          ReturnData: true
+        - Id: server
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: !Ref AWS::StackName
+              MetricName: ServerError
+            Period: 300
+            Stat: Sum
+        - Id: exception
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: !Ref AWS::StackName
+              MetricName: RailsException
+            Period: 300
+            Stat: Sum
+  MailFailures:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn: [MailFailureMetric, OperatorAlertsPolicy]
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-mail-failure"
+      AlarmDescription: Check Rails SMTP connectivity and the configured mail provider or staging sink.
+      ActionsEnabled: !If [Notify, true, false]
+      AlarmActions: [!Ref OperatorAlerts]
+      Namespace: !Ref AWS::StackName
+      MetricName: MailFailure
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  SesDeliveryFailures:
+    Type: AWS::CloudWatch::Alarm
+    Condition: WatchSesDelivery
+    DependsOn: OperatorAlertsPolicy
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-ses-delivery-failure"
+      AlarmDescription: Review transactional SES bounces and complaints in the existing configuration set.
+      ActionsEnabled: !If [Notify, true, false]
+      AlarmActions: [!Ref OperatorAlerts]
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Metrics:
+        - Id: failures
+          Expression: SUM([bounces,complaints])
+          ReturnData: true
+        - Id: bounces
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/SES
+              MetricName: Bounce
+              Dimensions:
+                - Name: ses:configuration-set
+                  Value: groceries-transactional
+            Period: 300
+            Stat: Sum
+        - Id: complaints
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/SES
+              MetricName: Complaint
+              Dimensions:
+                - Name: ses:configuration-set
+                  Value: groceries-transactional
+            Period: 300
+            Stat: Sum
+  BackupFailures:
+    Type: AWS::CloudWatch::Alarm
+    DependsOn: [BackupFailureMetric, OperatorAlertsPolicy]
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-backup-failure"
+      AlarmDescription: Check groceries-backup.service and verify the most recent successful archive.
+      ActionsEnabled: !If [Notify, true, false]
+      AlarmActions: [!Ref OperatorAlerts]
+      Namespace: !Ref AWS::StackName
+      MetricName: BackupFailure
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  SenderUser:
+    Value: !Ref SenderUser
+  LogGroup:
+    Value: !Ref Events
+  OperatorTopic:
+    Value: !Ref OperatorAlerts
