@@ -25,9 +25,10 @@ and reversal rehearsal before enabling the stable production route.
 ## Staging rehearsal
 
 On the disposable host, we rendered a temporary copy of the production proxy profile with
-`api-staging.groceries-app.com` as the site, `cjb-groceries-staging.herokuapp.com` as the upstream, and a literal
-`import groceries-production`. After validating and reloading that file, we simulated the AWS switch by restoring the
-default staging route to `127.0.0.1:3300`. We reloaded the temporary Heroku staging proxy to reverse the switch.
+`api-staging.groceries-app.com` as the site, `cjb-groceries-staging.herokuapp.com` as the upstream, and
+`groceries-production` as the import default. After validating and reloading that file, we simulated the AWS switch
+by restoring the default staging route to `127.0.0.1:3300`. We reloaded the temporary Heroku staging proxy to reverse
+the switch.
 
 On [staging run 52005310553-1](https://github.com/cbrenner04/groceries-service/actions/runs/52005310553), the stable and
 legacy hostnames both authenticated, rotated tokens and wrote to Heroku staging. After Heroku staging entered
