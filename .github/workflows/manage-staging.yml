@@ -1,0 +1,130 @@
+name: Manage AWS staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Authorize local SSH or stop staging
+        type: choice
+        options:
+          - authorize
+          - stop
+        required: true
+      run_id:
+        description: Target run ID and attempt from Run AWS staging (for example 123456789-1)
+        type: string
+        required: true
+      operator_ipv4:
+        description: Your public IPv4 (required for authorize)
+        type: string
+
+run-name: Manage AWS staging (${{ inputs.action }})
+
+permissions:
+  actions: read
+  contents: read
+  id-token: write
+
+concurrency:
+  group: groceries-aws-staging
+  cancel-in-progress: false
+
+jobs:
+  manage:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: staging
+    env:
+      AWS_STAGING_ROLE_ARN: ${{ vars.AWS_STAGING_ROLE_ARN }}
+      AWS_STAGING_HOSTED_ZONE_ID: ${{ vars.AWS_STAGING_HOSTED_ZONE_ID }}
+      ACTION: ${{ inputs.action }}
+      TARGET_RUN_ID: ${{ inputs.run_id }}
+    steps:
+      - name: Validate management request
+        id: request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          OPERATOR_IPV4: ${{ inputs.operator_ipv4 }}
+        run: |
+          set -euo pipefail
+          [[ "$TARGET_RUN_ID" =~ ^[1-9][0-9]{0,29}-[1-9][0-9]{0,8}$ && ${#TARGET_RUN_ID} -le 40 ]] || {
+            echo "::error::Use the GitHub run ID and attempt, joined by a hyphen."
+            exit 1
+          }
+          printf 'run_id=%s\n' "$TARGET_RUN_ID" >> "$GITHUB_OUTPUT"
+          case "$ACTION" in
+            authorize)
+              if [[ ! "$OPERATOR_IPV4" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+                echo "::error::Authorize requires an operator IPv4."
+                exit 1
+              fi
+              printf '::add-mask::%s\n' "$OPERATOR_IPV4"
+              attempt=${TARGET_RUN_ID##*-}
+              run=${TARGET_RUN_ID%-*}
+              if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/attempts/$attempt" |
+                jq -e --arg branch "$DEFAULT_BRANCH" --arg run "$run" --arg attempt "$attempt" '
+                  (.id | tostring) == $run and (.run_attempt | tostring) == $attempt
+                  and .path == ".github/workflows/run-staging.yml" and .head_branch == $branch
+                  and .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success"
+                ' >/dev/null; then
+                echo "::error::Authorize requires a successful provisioning attempt on the default branch."
+                exit 1
+              fi
+              ;;
+            stop)
+              [[ -z "$OPERATOR_IPV4" ]] || {
+                echo "::error::Clear the operator IPv4 when stopping staging."
+                exit 1
+              }
+              ;;
+            *) exit 1 ;;
+          esac
+          if [[ ! "$AWS_STAGING_ROLE_ARN" =~ ^arn:aws:iam::([0-9]{12}):role/groceries-staging-deploy$ ]]; then
+            echo "::error::Set AWS_STAGING_ROLE_ARN to the staging deployment role."
+            exit 1
+          fi
+          printf 'account_id=%s\n' "${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          [[ "$AWS_STAGING_HOSTED_ZONE_ID" =~ ^Z[A-Z0-9]+$ ]]
+      - name: Check out trusted AWS automation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Assume staging deployment role through GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: us-east-1
+          role-to-assume: ${{ env.AWS_STAGING_ROLE_ARN }}
+          role-session-name: staging-manage-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 900
+          allowed-account-ids: ${{ steps.request.outputs.account_id }}
+          unset-current-credentials: true
+      - name: Manage the identified staging run
+        id: manage
+        env:
+          OPERATOR_IPV4: ${{ inputs.operator_ipv4 }}
+        run: |
+          set -euo pipefail
+          if [[ "$ACTION" == authorize ]]; then
+            ops/aws/manage-staging.sh authorize "$TARGET_RUN_ID" "$OPERATOR_IPV4"
+          else
+            ops/aws/manage-staging.sh stop "$TARGET_RUN_ID"
+          fi
+      - name: Publish management outcome
+        if: always()
+        env:
+          VALIDATED_RUN_ID: ${{ steps.request.outputs.run_id }}
+          OUTCOME: ${{ steps.manage.outcome }}
+        run: |
+          {
+            printf '## AWS staging management\n\n'
+            printf '| Item | Value |\n| --- | --- |\n'
+            printf '| Target run | `%s` |\n' "${VALIDATED_RUN_ID:-invalid}"
+            printf '| Action | `%s` |\n' "$ACTION"
+            printf '| Outcome | `%s` |\n' "${OUTCOME:-skipped}"
+            if [[ "$OUTCOME" != success ]]; then
+              printf '\nSee the management step for the reason. Retry the same run ID after resolving it.\n'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
