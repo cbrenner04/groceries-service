@@ -1,0 +1,59 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Groceries transactional email in us-east-1
+Parameters:
+  PublicHostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: Existing public hosted zone for groceries-app.com
+Resources:
+  SendingIdentity:
+    Type: AWS::SES::EmailIdentity
+    Properties:
+      EmailIdentity: groceries-app.com
+      DkimAttributes:
+        SigningEnabled: true
+      ConfigurationSetAttributes:
+        ConfigurationSetName: !Ref TransactionalMail
+  DkimRecords:
+    Type: AWS::Route53::RecordSetGroup
+    Properties:
+      HostedZoneId: !Ref PublicHostedZoneId
+      RecordSets:
+        - Name: !GetAtt SendingIdentity.DkimDNSTokenName1
+          Type: CNAME
+          TTL: "300"
+          ResourceRecords:
+            - !GetAtt SendingIdentity.DkimDNSTokenValue1
+        - Name: !GetAtt SendingIdentity.DkimDNSTokenName2
+          Type: CNAME
+          TTL: "300"
+          ResourceRecords:
+            - !GetAtt SendingIdentity.DkimDNSTokenValue2
+        - Name: !GetAtt SendingIdentity.DkimDNSTokenName3
+          Type: CNAME
+          TTL: "300"
+          ResourceRecords:
+            - !GetAtt SendingIdentity.DkimDNSTokenValue3
+  TransactionalMail:
+    Type: AWS::SES::ConfigurationSet
+    Properties:
+      Name: groceries-transactional
+      SuppressionOptions:
+        SuppressedReasons:
+          - BOUNCE
+          - COMPLAINT
+  DeliveryMetrics:
+    Type: AWS::SES::ConfigurationSetEventDestination
+    Properties:
+      ConfigurationSetName: !Ref TransactionalMail
+      EventDestination:
+        Name: delivery-metrics
+        Enabled: true
+        MatchingEventTypes:
+          - DELIVERY
+          - BOUNCE
+          - COMPLAINT
+        CloudWatchDestination:
+          DimensionConfigurations:
+            - DimensionName: "ses:configuration-set"
+              DimensionValueSource: messageTag
+              DefaultDimensionValue: !Ref TransactionalMail

@@ -39,3 +39,5 @@ test:
 
 production:
   <<: *default_settings
+  <% aws_host = ENV["DATABASE_URL"].to_s.match?(%r{\Apostgresql:///[^?]+\?(?:.*&)?host=/var/run/postgresql(?:&|\z)}) %>
+  agent_enabled: <%= aws_host || ENV["NEW_RELIC_LICENSE_KEY"].to_s.strip.empty? ? false : "auto" %>

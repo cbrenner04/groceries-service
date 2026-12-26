@@ -1,0 +1,54 @@
+name: Expire AWS staging runs
+
+on:
+  schedule:
+    - cron: "19 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: expire-aws-staging
+  cancel-in-progress: false
+
+jobs:
+  expire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: staging-cleanup
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_STAGING_ROLE_ARN: ${{ vars.AWS_STAGING_ROLE_ARN }}
+      AWS_STAGING_HOSTED_ZONE_ID: ${{ vars.AWS_STAGING_HOSTED_ZONE_ID }}
+    steps:
+      - name: Check cleanup configuration
+        id: cleanup_config
+        run: |
+          if [[ ! "$AWS_STAGING_ROLE_ARN" =~ ^arn:aws:iam::([0-9]{12}):role/groceries-staging-cleanup$ ]]; then
+            echo "::error::Set AWS_STAGING_ROLE_ARN to the staging cleanup role."
+            exit 1
+          fi
+          echo "account_id=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          if [[ ! "$AWS_STAGING_HOSTED_ZONE_ID" =~ ^Z[A-Z0-9]+$ ]]; then
+            echo "::error::Set AWS_STAGING_HOSTED_ZONE_ID to the hosted zone authorized for cleanup."
+            exit 1
+          fi
+      - name: Check out service
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Assume cleanup role through GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: us-east-1
+          role-to-assume: ${{ env.AWS_STAGING_ROLE_ARN }}
+          role-session-name: staging-expiry-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 900
+          allowed-account-ids: ${{ steps.cleanup_config.outputs.account_id }}
+          unset-current-credentials: true
+      - name: Remove expired runs
+        run: ops/aws/expire-staging.sh

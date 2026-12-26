@@ -17,18 +17,32 @@ Rails.application.configure do
   end
   config.active_record.dump_schema_after_migration = false
   config.action_mailer.delivery_method = :smtp
-  config.action_mailer.perform_deliveries = true
-  config.action_mailer.smtp_settings = {
-    port: ENV['MAILGUN_SMTP_PORT'],
-    address: ENV['MAILGUN_SMTP_SERVER'],
-    user_name: ENV['MAILGUN_SMTP_LOGIN'],
-    password: ENV['MAILGUN_SMTP_PASSWORD'],
-    domain: 'groceries-app.com',
-    authentication: :plain,
-  }
+  # Disposable hosts use the run-specific local database created by staging setup.
+  staging = ENV["DATABASE_URL"].to_s.start_with?("postgresql:///groceries_staging_")
+  if staging
+    sink_ready = ENV["STAGING_SMTP_ADDRESS"] == "127.0.0.1" && ENV["STAGING_SMTP_PORT"] == "1025"
+    config.action_mailer.perform_deliveries = sink_ready
+    config.action_mailer.smtp_settings = {
+      address: "127.0.0.1",
+      port: 1025,
+      enable_starttls_auto: false
+    }
+  else
+    config.action_mailer.perform_deliveries = true
+    config.action_mailer.smtp_settings = {
+      port: ENV["SMTP_PORT"].presence || ENV["MAILGUN_SMTP_PORT"],
+      address: ENV["SMTP_ADDRESS"].presence || ENV["MAILGUN_SMTP_SERVER"],
+      user_name: ENV["SMTP_USERNAME"].presence || ENV["MAILGUN_SMTP_LOGIN"],
+      password: ENV["SMTP_PASSWORD"].presence || ENV["MAILGUN_SMTP_PASSWORD"],
+      domain: "groceries-app.com",
+      authentication: :plain
+    }
+  end
+
+  config.client[:url] = "https://staging.groceries-app.com" if staging
   config.action_mailer.default_url_options = {
-    host: 'groceries-app.com',
-    protocol: 'https'
+    host: staging ? "api-staging.groceries-app.com" : "groceries-app.com",
+    protocol: "https"
   }
   config.lograge.enabled = true
   config.lograge.custom_options = lambda do |event|
