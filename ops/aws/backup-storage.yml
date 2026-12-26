@@ -1,0 +1,294 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Private encrypted PostgreSQL backup storage for Groceries in us-east-1
+
+# Deploy once as stack groceries-backup-storage in us-east-1 with CAPABILITY_IAM.
+# This stack owns separate private, versioned, AES256-encrypted S3 buckets and
+# least-privilege IAM users for staging and production backups.
+#
+# To configure a host (performed by prepare-production.sh in step 17, or
+# manually during staging trials):
+# 1. Install ops/aws/backup-db.sh to /usr/local/libexec/groceries/backup-db (0755)
+#    and ops/aws/groceries-backup.{service,timer} to /etc/systemd/system/ (0644).
+# 2. Write root-owned 0600 /etc/groceries/backup.env with BACKUP_ENVIRONMENT
+#    (staging or production) and BACKUP_BUCKET from StagingBackupBucketName or
+#    ProductionBackupBucketName.
+# 3. Create one IAM access key for StagingBackupUser or ProductionBackupUser,
+#    transfer it as the default AWS credentials profile in root-owned 0600
+#    /etc/groceries/backup.credentials over pinned SSH, and remove the input copy.
+# 4. Run an initial quarterly backup, then enable groceries-backup.timer.
+#    Revoke any temporary staging access key after a disposable staging trial.
+
+Resources:
+  ProductionBackupBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+          - Id: ExpireNoncurrentVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+          - Id: ExpireDeleteMarkers
+            Status: Enabled
+            ExpiredObjectDeleteMarker: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+
+  StagingBackupBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+          - Id: ExpireNoncurrentVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+          - Id: ExpireDeleteMarkers
+            Status: Enabled
+            ExpiredObjectDeleteMarker: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+
+  ProductionBackupUser:
+    Type: AWS::IAM::User
+    Properties:
+      Path: /groceries/backups/
+      Policies:
+        - PolicyName: production-postgresql-backups
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ListProductionBackups
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt ProductionBackupBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - quarterly/
+                      - quarterly/*
+                      - manual/
+                      - manual/*
+              - Sid: ReadWriteProductionBackups
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource:
+                  - !Sub "${ProductionBackupBucket.Arn}/quarterly/*"
+                  - !Sub "${ProductionBackupBucket.Arn}/manual/*"
+              - Sid: RotateQuarterlyProductionBackups
+                Effect: Allow
+                Action: s3:DeleteObject
+                Resource: !Sub "${ProductionBackupBucket.Arn}/quarterly/*"
+
+  StagingBackupUser:
+    Type: AWS::IAM::User
+    Properties:
+      Path: /groceries/backups/
+      Policies:
+        - PolicyName: staging-postgresql-backups
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ListStagingBackups
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt StagingBackupBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - quarterly/
+                      - quarterly/*
+                      - manual/
+                      - manual/*
+              - Sid: ReadWriteStagingBackups
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource:
+                  - !Sub "${StagingBackupBucket.Arn}/quarterly/*"
+                  - !Sub "${StagingBackupBucket.Arn}/manual/*"
+              - Sid: RotateQuarterlyStagingBackups
+                Effect: Allow
+                Action: s3:DeleteObject
+                Resource: !Sub "${StagingBackupBucket.Arn}/quarterly/*"
+
+  ProductionBackupBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ProductionBackupBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt ProductionBackupBucket.Arn
+              - !Sub "${ProductionBackupBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          - Sid: DenyUnencryptedUploads
+            Effect: Deny
+            Principal: "*"
+            Action: s3:PutObject
+            Resource: !Sub "${ProductionBackupBucket.Arn}/*"
+            Condition:
+              StringNotEquals:
+                s3:x-amz-server-side-encryption: AES256
+          - Sid: DenyOverwriteBackups
+            Effect: Deny
+            Principal: "*"
+            Action: s3:PutObject
+            Resource:
+              - !Sub "${ProductionBackupBucket.Arn}/quarterly/*"
+              - !Sub "${ProductionBackupBucket.Arn}/manual/*"
+            Condition:
+              StringNotEquals:
+                s3:if-none-match: "*"
+          - Sid: DenyStagingBackupUser
+            Effect: Deny
+            Principal:
+              AWS: !GetAtt StagingBackupUser.Arn
+            Action: s3:*
+            Resource:
+              - !GetAtt ProductionBackupBucket.Arn
+              - !Sub "${ProductionBackupBucket.Arn}/*"
+          - Sid: DenyManualBackupDeletion
+            Effect: Deny
+            Principal:
+              AWS: !GetAtt ProductionBackupUser.Arn
+            Action: s3:DeleteObject
+            Resource: !Sub "${ProductionBackupBucket.Arn}/manual/*"
+          - Sid: DenyVersionAndBucketMutation
+            Effect: Deny
+            Principal:
+              AWS: !GetAtt ProductionBackupUser.Arn
+            Action:
+              - s3:DeleteObjectVersion
+              - s3:PutBucketVersioning
+              - s3:PutLifecycleConfiguration
+              - s3:DeleteBucket
+              - s3:DeleteBucketPolicy
+              - s3:PutBucketPolicy
+            Resource:
+              - !GetAtt ProductionBackupBucket.Arn
+              - !Sub "${ProductionBackupBucket.Arn}/*"
+
+  StagingBackupBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StagingBackupBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt StagingBackupBucket.Arn
+              - !Sub "${StagingBackupBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          - Sid: DenyUnencryptedUploads
+            Effect: Deny
+            Principal: "*"
+            Action: s3:PutObject
+            Resource: !Sub "${StagingBackupBucket.Arn}/*"
+            Condition:
+              StringNotEquals:
+                s3:x-amz-server-side-encryption: AES256
+          - Sid: DenyOverwriteBackups
+            Effect: Deny
+            Principal: "*"
+            Action: s3:PutObject
+            Resource:
+              - !Sub "${StagingBackupBucket.Arn}/quarterly/*"
+              - !Sub "${StagingBackupBucket.Arn}/manual/*"
+            Condition:
+              StringNotEquals:
+                s3:if-none-match: "*"
+          - Sid: DenyProductionBackupUser
+            Effect: Deny
+            Principal:
+              AWS: !GetAtt ProductionBackupUser.Arn
+            Action: s3:*
+            Resource:
+              - !GetAtt StagingBackupBucket.Arn
+              - !Sub "${StagingBackupBucket.Arn}/*"
+          - Sid: DenyManualBackupDeletion
+            Effect: Deny
+            Principal:
+              AWS: !GetAtt StagingBackupUser.Arn
+            Action: s3:DeleteObject
+            Resource: !Sub "${StagingBackupBucket.Arn}/manual/*"
+          - Sid: DenyVersionAndBucketMutation
+            Effect: Deny
+            Principal:
+              AWS: !GetAtt StagingBackupUser.Arn
+            Action:
+              - s3:DeleteObjectVersion
+              - s3:PutBucketVersioning
+              - s3:PutLifecycleConfiguration
+              - s3:DeleteBucket
+              - s3:DeleteBucketPolicy
+              - s3:PutBucketPolicy
+            Resource:
+              - !GetAtt StagingBackupBucket.Arn
+              - !Sub "${StagingBackupBucket.Arn}/*"
+
+Outputs:
+  ProductionBackupBucketName:
+    Value: !Ref ProductionBackupBucket
+  ProductionBackupBucketArn:
+    Value: !GetAtt ProductionBackupBucket.Arn
+  ProductionBackupUser:
+    Value: !Ref ProductionBackupUser
+  StagingBackupBucketName:
+    Value: !Ref StagingBackupBucket
+  StagingBackupBucketArn:
+    Value: !GetAtt StagingBackupBucket.Arn
+  StagingBackupUser:
+    Value: !Ref StagingBackupUser
