@@ -179,6 +179,7 @@ if __name__ == "__main__":
         print("Groceries monitor could not collect or send events.", file=sys.stderr)
         sys.exit(1)
 PYTHON
+chmod 0644 /usr/local/libexec/groceries/send-monitoring.py
 
 cat > /etc/systemd/system/groceries-monitoring.service <<UNIT
 [Unit]
@@ -243,6 +244,7 @@ AccuracySec=1s
 WantedBy=timers.target
 UNIT
 
+chmod 0644 /etc/systemd/system/groceries-{monitoring,heartbeat}.{service,timer}
 systemctl daemon-reload
 systemctl start groceries-heartbeat.service
 systemctl start groceries-monitoring.service
