@@ -471,6 +471,32 @@ jobs:
           fi
 
           printf 'teardown_ok=true\nteardown_note=%s\n' "$(IFS='; '; echo "${teardown_notes[*]}")" >> "$GITHUB_OUTPUT"
+      - name: Write retained staging connection details
+        if: env.RETAIN_HOST == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          EXPIRY: ${{ needs.provision.outputs.expiry }}
+          SSH_HOST_KEY: ${{ needs.provision.outputs.ssh_host_key }}
+          RELEASE_COMMIT: ${{ needs.build.outputs.commit }}
+          RELEASE_ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+          RELEASE_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$SSH_HOST_KEY" =~ ^ssh-ed25519\ [A-Za-z0-9+/]+={0,2}$ ]]
+          jq -n --arg run_id "$RUN_ID" --arg ipv4 "$STAGING_IPV4" --arg expiry "$EXPIRY" \
+            --arg ssh_host_key "$SSH_HOST_KEY" --arg api_url https://api-staging.groceries-app.com \
+            --arg frontend_url https://staging.groceries-app.com --arg service_commit "$RELEASE_COMMIT" \
+            --arg release_artifact_id "$RELEASE_ARTIFACT_ID" --arg release_sha256 "$RELEASE_SHA256" \
+            '{run_id: $run_id, ipv4: $ipv4, expiry: $expiry, ssh_host_key: $ssh_host_key,
+              api_url: $api_url, frontend_url: $frontend_url, service_commit: $service_commit,
+              release_artifact_id: $release_artifact_id, release_sha256: $release_sha256}' \
+            >"$RUNNER_TEMP/staging-connection.json"
+      - name: Upload retained staging connection details
+        if: env.RETAIN_HOST == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: staging-connection-${{ env.RUN_ID }}
+          path: ${{ runner.temp }}/staging-connection.json
+          if-no-files-found: error
       - name: Publish run summary
         if: always()
         env:
@@ -519,6 +545,13 @@ jobs:
             printf '| Host | %s |\n' "$host_state"
             printf '| Teardown | %s |\n' "$teardown"
             printf '| E2E tests | Local only (not run by Actions) |\n'
+            if [[ "$RETAIN_HOST" == true ]]; then
+              printf '\n### Browser staging\n\n'
+              printf 'Use %s for browser testing. The API is available at %s.\n' "$frontend_url" "$api_url"
+              printf '\n### SSH access and early stop\n\n'
+              printf 'Use [Manage AWS staging](%s/%s/actions/workflows/manage-staging.yml) with run ID `%s` to authorize one public IPv4 for SSH or stop the run early.\n' \
+                "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$RUN_ID"
+            fi
             if [[ "$RETAIN_HOST" == true && "$LOCAL_SSH_CONFIGURED" == true ]]; then
               printf '\n### Local feature tests\n\n'
               printf 'This host was retained with SSH open to **local_ssh_ipv4**. From `groceries_features`:\n\n'
@@ -528,9 +561,7 @@ jobs:
                 "$RUN_ID" "$STAGING_IPV4" "$frontend_url"
               printf '3. Use AWS credentials that can read the disposable host, then run `bin/run-aws-staging`.\n'
             elif [[ "$RETAIN_HOST" == true ]]; then
-              printf '\n### Browser staging\n\n'
-              printf 'This host was retained for manual testing at %s and %s. Port 22 remains limited to the provisioner /32. For local `bin/run-aws-staging`, authorize your public IPv4 on port 22 for run `%s`, or delete the host and redeploy with **local_ssh_ipv4** set. Do not start a second workflow while this run still owns api-staging.\n' \
-                "$api_url" "$frontend_url" "$RUN_ID"
+              printf 'Port 22 remains limited to the provisioner. Choose **authorize** to enable SSH from your public IPv4.\n'
             elif [[ "$teardown" == removed ]]; then
               printf '\nThe disposable host and DNS for this run were removed at the end of the workflow.\n'
             fi
