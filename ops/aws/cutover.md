@@ -5,9 +5,11 @@
 The production target is the PostgreSQL 17 database `groceries` on the
 `groceries-production` Lightsail instance in `us-east-1`. The stable API
 `api.groceries-app.com` currently proxies to `cjb-groceries.herokuapp.com`.
-Supported browser builds use the stable name. Clients that still hard-code
-the Heroku hostname are retired for this cutover. Keep that hostname and its
-data available for rollback under maintenance.
+The operator confirmed that neither current user will use Heroku after
+cutover. The supported production path is the stable API hostname on AWS.
+The direct Heroku hostname is retired as a supported user path. Retain
+Heroku for the final backup and operational rollback until the retirement
+step.
 
 The [selected staging run](https://github.com/cbrenner04/groceries-service/actions/runs/51983795968)
 and [production deployment](https://github.com/cbrenner04/groceries-service/actions/runs/52000926504)
@@ -23,9 +25,11 @@ files under `/opt/groceries/current` with the
 [capacity trial](capacity.md). The pinned December 26 Lightsail check matched
 all four release values and found zero public tables in the target. Check the production Caddy upstream and save
 the exact live Caddyfile, Heroku dyno formation and scheduled jobs for rollback.
-Record the named rollback owner, the approved window and its cutoff. Budget
-from the [restore rehearsal](restore-rehearsal.md) and include time for the
-routing and smoke checks.
+Record the rollback owner, maintenance window and cutoff with the
+operator's go-ahead. The rollback owner decides whether to continue or
+revert if a check fails or the window runs out. The maintenance window is when writes
+can be paused while the final backup, restore, routing and smoke checks run.
+Use the [restore rehearsal](restore-rehearsal.md) to estimate the duration.
 
 Confirm SES, the outage and recovery notifications, and database recovery
 evidence. Route 53 publishes `v=DMARC1; p=none` at
