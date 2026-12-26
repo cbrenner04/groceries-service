@@ -28,12 +28,13 @@ jobs:
       SESSION_NAME: staging-access-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Check role configuration
+        id: role_config
         run: |
           if [[ ! "$EXPECTED_ROLE_ARN" =~ ^arn:aws:iam::([0-9]{12}):role/${EXPECTED_ROLE_NAME}$ ]]; then
             echo "::error::Set AWS_STAGING_ROLE_ARN to the expected role for this environment."
             exit 1
           fi
-          echo "EXPECTED_ACCOUNT_ID=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
+          echo "account_id=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
       - name: Assume role through GitHub OIDC
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
@@ -41,11 +42,11 @@ jobs:
           role-to-assume: ${{ env.EXPECTED_ROLE_ARN }}
           role-session-name: ${{ env.SESSION_NAME }}
           role-duration-seconds: 900
-          allowed-account-ids: ${{ env.EXPECTED_ACCOUNT_ID }}
+          allowed-account-ids: ${{ steps.role_config.outputs.account_id }}
           unset-current-credentials: true
       - name: Verify assumed identity
         run: |
-          expected_arn="arn:aws:sts::$EXPECTED_ACCOUNT_ID:assumed-role/$EXPECTED_ROLE_NAME/$SESSION_NAME"
+          expected_arn="arn:aws:sts::${{ steps.role_config.outputs.account_id }}:assumed-role/$EXPECTED_ROLE_NAME/$SESSION_NAME"
           actual_arn=$(aws sts get-caller-identity --query Arn --output text)
           if [[ "$actual_arn" != "$expected_arn" ]]; then
             echo "::error::The assumed identity did not match the configured staging role."

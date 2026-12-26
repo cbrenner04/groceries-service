@@ -71,7 +71,7 @@ jobs:
             echo "::error::Set AWS_STAGING_ROLE_ARN to the staging deployment role."
             exit 1
           fi
-          echo "EXPECTED_ACCOUNT_ID=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
+          echo "account_id=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
           for name in AWS_STAGING_HOSTED_ZONE_ID AWS_STAGING_HOST_KEY_BUCKET AWS_STAGING_TLS_BUCKET; do
             if [[ -z "${!name}" ]]; then
               echo "::error::Set $name on the staging environment."
@@ -101,7 +101,7 @@ jobs:
           role-to-assume: ${{ env.AWS_STAGING_ROLE_ARN }}
           role-session-name: staging-run-${{ steps.identity.outputs.run_id }}
           role-duration-seconds: 3600
-          allowed-account-ids: ${{ env.EXPECTED_ACCOUNT_ID }}
+          allowed-account-ids: ${{ steps.identity.outputs.account_id }}
           unset-current-credentials: true
       - name: Install runner dependencies
         run: |
@@ -355,6 +355,7 @@ jobs:
       SHOULD_TEARDOWN: ${{ needs.provision.outputs.create_attempted == 'true' && !(inputs.interactive == true && needs.provision.result == 'success' && needs.provision.outputs.host_ready == 'true') }}
     steps:
       - name: Validate deployment role
+        id: deploy_role
         if: env.SHOULD_TEARDOWN == 'true'
         run: |
           set -euo pipefail
@@ -362,7 +363,7 @@ jobs:
             echo "::error::Set AWS_STAGING_ROLE_ARN to the staging deployment role."
             exit 1
           fi
-          echo "EXPECTED_ACCOUNT_ID=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
+          echo "account_id=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
           [[ "$AWS_STAGING_HOSTED_ZONE_ID" =~ ^Z[A-Z0-9]+$ ]]
       - name: Check out trusted AWS automation
         if: env.SHOULD_TEARDOWN == 'true'
@@ -378,7 +379,7 @@ jobs:
           role-to-assume: ${{ env.AWS_STAGING_ROLE_ARN }}
           role-session-name: staging-finalize-${{ env.RUN_ID }}
           role-duration-seconds: 900
-          allowed-account-ids: ${{ env.EXPECTED_ACCOUNT_ID }}
+          allowed-account-ids: ${{ steps.deploy_role.outputs.account_id }}
           unset-current-credentials: true
       - name: Remove run-scoped DNS and host
         id: teardown
