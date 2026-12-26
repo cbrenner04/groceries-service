@@ -1,0 +1,127 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Isolated Groceries production Lightsail host, static IP, DNS and SES SMTP user in us-east-1
+
+# Deploy once as stack groceries-production-host in us-east-1 with CAPABILITY_IAM
+# after reviewing the change set (--no-execute-changeset).
+#
+# Provisioned resources:
+# - micro_3_0 Ubuntu 24.04 Lightsail instance (measured in ops/aws/capacity.md)
+#   tagged groceries-environment=production (isolated from disposable staging roles)
+# - Attached static IPv4 and Route 53 A record for api.groceries-app.com
+# - Restricted firewall: TCP 22 to a single operator IPv4 /32, TCP 80/443 public;
+#   PostgreSQL (5432) and Puma (3300) are never publicly exposed
+# - Least-privilege SES SMTP IAM user scoped to groceries-app.com senders
+#
+# After stack creation, record the instance's Ed25519 SSH host public key
+# (/etc/ssh/ssh_host_ed25519_key.pub via Lightsail browser SSH) in a private
+# known_hosts file before running ops/aws/prepare-production.sh.
+
+Parameters:
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: Existing public Route 53 hosted zone for groceries-app.com
+  AdminIpv4Cidr:
+    Type: String
+    AllowedPattern: "^([0-9]{1,3}\\.){3}[0-9]{1,3}/32$"
+    Description: Single operator public IPv4 /32 allowed to reach SSH (port 22)
+  AvailabilityZone:
+    Type: String
+    Default: "us-east-1a"
+    AllowedPattern: "^us-east-1[a-f]$"
+    Description: Lightsail availability zone in us-east-1
+  InstanceName:
+    Type: String
+    Default: "groceries-production"
+    AllowedPattern: "^groceries-production(-[a-z0-9-]+)?$"
+    Description: Production Lightsail instance name (distinct from groceries-staging-*)
+  StaticIpName:
+    Type: String
+    Default: "groceries-production-ip"
+    AllowedPattern: "^groceries-production-[a-z0-9-]+$"
+    Description: Production Lightsail static IP name
+
+Resources:
+  ProductionInstance:
+    Type: AWS::Lightsail::Instance
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      InstanceName: !Ref InstanceName
+      AvailabilityZone: !Ref AvailabilityZone
+      BlueprintId: ubuntu_24_04
+      BundleId: micro_3_0
+      Networking:
+        Ports:
+          - FromPort: 22
+            ToPort: 22
+            Protocol: tcp
+            Cidrs:
+              - !Ref AdminIpv4Cidr
+          - FromPort: 80
+            ToPort: 80
+            Protocol: tcp
+            Cidrs:
+              - 0.0.0.0/0
+          - FromPort: 443
+            ToPort: 443
+            Protocol: tcp
+            Cidrs:
+              - 0.0.0.0/0
+      Tags:
+        - Key: groceries-environment
+          Value: production
+        - Key: groceries-service
+          Value: api
+
+  ProductionStaticIp:
+    Type: AWS::Lightsail::StaticIp
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      StaticIpName: !Ref StaticIpName
+      AttachedTo: !Ref ProductionInstance
+
+  ApiDnsRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: api.groceries-app.com.
+      Type: A
+      TTL: "300"
+      ResourceRecords:
+        - !GetAtt ProductionStaticIp.IpAddress
+
+  ProductionSmtpUser:
+    Type: AWS::IAM::User
+    Properties:
+      Path: /groceries/mail/
+      Policies:
+        - PolicyName: send-production-transactional-mail
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: SendTransactionalMail
+                Effect: Allow
+                Action: ses:SendRawEmail
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/groceries-app.com"
+                  - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/groceries-transactional"
+                Condition:
+                  StringEquals:
+                    ses:FromAddress:
+                      - no-reply@groceries-app.com
+                      - do-not-reply@groceries-app.com
+
+Outputs:
+  InstanceName:
+    Value: !Ref ProductionInstance
+  InstanceArn:
+    Value: !GetAtt ProductionInstance.InstanceArn
+  StaticIpName:
+    Value: !Ref ProductionStaticIp
+  StaticIpAddress:
+    Value: !GetAtt ProductionStaticIp.IpAddress
+  ApiHostname:
+    Value: api.groceries-app.com
+  ProductionSmtpUser:
+    Value: !Ref ProductionSmtpUser
