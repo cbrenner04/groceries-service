@@ -2,10 +2,17 @@
 
 ## Domain and delivery failures
 
-Deploy [ses.yml](ses.yml) in `us-east-1` with `PublicHostedZoneId` set to the
-existing public Route 53 zone for `groceries-app.com`. Review the change set
-and compare the zone before and after deployment. The stack adds the three
-Easy DKIM CNAME records.
+Deploy [ses.yml](ses.yml) in `us-east-1`. Set `hosted_zone_id` to the ID of the
+existing public Route 53 zone for `groceries-app.com`.
+
+```sh
+aws cloudformation deploy --region us-east-1 --stack-name groceries-ses \
+  --template-file ops/aws/ses.yml --parameter-overrides PublicHostedZoneId="$hosted_zone_id" \
+  --no-execute-changeset
+```
+
+Review and execute the change set, then compare the zone before and after
+deployment. The stack adds the three Easy DKIM CNAME records.
 
 ```sh
 aws sesv2 get-email-identity --region us-east-1 --email-identity groceries-app.com \
@@ -95,6 +102,20 @@ shared evidence. Send separate synthetic probes to `bounce@simulator.amazonses.c
 and `complaint@simulator.amazonses.com` and check the corresponding CloudWatch
 counts. The simulator does not add addresses to the suppression list, so verify
 both suppression reasons from the configuration set.
+
+### Check DMARC before production cutover
+
+- Before relying on production inbox placement, publish a TXT record at
+  `_dmarc.groceries-app.com` with `p=none`. Verify inbox receipt and DMARC PASS
+  for both SES sender addresses and the Mailgun return path before enforcing
+  `quarantine` or `reject`. In the step 12 trial, Gmail reported DKIM PASS for
+  both senders and showed DMARC FAIL on messages sent while the domain had no
+  DMARC record.
+- With the default SES MAIL FROM domain under `amazonses.com`, DMARC alignment
+  comes from the passing `groceries-app.com` DKIM signature. If cutover also
+  calls for SPF alignment, use a custom MAIL FROM subdomain and verify its SPF
+  record authorizes SES. The apex SPF record does not control SPF for that
+  subdomain. See [SES DMARC alignment](https://docs.aws.amazon.com/ses/latest/dg/send-email-authentication-dmarc.html).
 
 ## Rehearse the Mailgun return path
 
