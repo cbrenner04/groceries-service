@@ -179,9 +179,12 @@ Resources:
       Namespace: !Ref AWS::StackName
       MetricName: Heartbeat
       Statistic: Sum
-      Period: 120
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 3
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 4
+      EvaluationWindow:
+        WallClockWindow:
+          Timezone: UTC
       Threshold: 1
       ComparisonOperator: LessThanThreshold
       TreatMissingData: breaching
