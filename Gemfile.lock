@@ -143,7 +143,7 @@ GEM
       rb-fsevent (~> 0.10, >= 0.10.3)
       rb-inotify (~> 0.9, >= 0.9.10)
     logger (1.7.0)
-    lograge (0.15.1)
+    lograge (0.16.0)
       actionpack (>= 4)
       activesupport (>= 4)
       logger
@@ -177,12 +177,12 @@ GEM
     newrelic_rpm (10.10.0)
       logger
     nio4r (2.8.1)
-    nokogiri (1.19.8)
+    nokogiri (1.20.0)
       mini_portile2 (~> 2.8.2)
       racc (~> 1.4)
-    nokogiri (1.19.8-x86_64-darwin)
+    nokogiri (1.20.0-x86_64-darwin)
       racc (~> 1.4)
-    nokogiri (1.19.8-x86_64-linux-gnu)
+    nokogiri (1.20.0-x86_64-linux-gnu)
       racc (~> 1.4)
     orm_adapter (0.5.0)
     parallel (2.3.0)
@@ -261,7 +261,7 @@ GEM
       prism (>= 1.6.0)
       rbs (>= 4.0.0)
       tsort
-    regexp_parser (2.13.4)
+    regexp_parser (2.14.0)
     reline (0.8.0)
       io-console (~> 0.9)
     request_store (1.7.0)
@@ -380,7 +380,7 @@ DEPENDENCIES
   devise_token_auth (~> 1.2, >= 1.2.6)
   factory_bot_rails (~> 6.3, >= 6.3.0)
   listen (~> 3.2)
-  lograge (~> 0.15.0)
+  lograge (~> 0.16.0)
   net-imap (>= 0.5.7)
   net-pop
   net-smtp (~> 0.5.0)
@@ -408,7 +408,7 @@ DEPENDENCIES
   tzinfo (~> 2.0, >= 2.0.2)
 
 RUBY VERSION
-   ruby 4.0.10p0
+   ruby 4.1.0p0
 
 BUNDLED WITH
    2.6.9
