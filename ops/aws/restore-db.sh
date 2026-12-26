@@ -8,12 +8,26 @@ fail() {
   exit 1
 }
 
-[[ $# -eq 3 ]] || fail "Usage: restore-db.sh DATABASE ARCHIVE SHA256"
+production=false
+if [[ "${1:-}" == --production ]]; then
+  production=true
+  shift
+fi
+
+[[ $# -eq 3 ]] || fail "Usage: restore-db.sh [--production] DATABASE ARCHIVE SHA256"
 database=$1
 archive=$2
 expected_digest=$3
-[[ "$database" =~ ^groceries_staging_rehearsal_[a-z0-9_]{1,35}$ ]] ||
-  fail "The database must have a groceries_staging_rehearsal_* name."
+if [[ "$production" == true ]]; then
+  [[ "$database" == groceries ]] || fail "Production mode requires the groceries database."
+  for unit in groceries.service groceries-backup.timer groceries-backup.service; do
+    [[ "$(systemctl show --property=ActiveState --value "$unit")" == inactive ]] ||
+      fail "Confirm $unit is inactive before a production restore."
+  done
+else
+  [[ "$database" =~ ^groceries_staging_rehearsal_[a-z0-9_]{1,35}$ ]] ||
+    fail "The database must have a groceries_staging_rehearsal_* name."
+fi
 [[ "$expected_digest" =~ ^[a-f0-9]{64}$ ]] || fail "Expected a lowercase SHA-256 digest."
 [[ -f "$archive" && ! -L "$archive" && -s "$archive" ]] || fail "Expected a regular, nonempty archive."
 [[ "$(id -un)" == groceries ]] || fail "Run as the groceries Unix account."
@@ -45,21 +59,27 @@ fi
 # Render the complete archive before starting psql so an incomplete stream cannot commit.
 if ! env -i "$pg_bin/psql" --no-psqlrc --no-password --quiet --set=ON_ERROR_STOP=1 \
   --host=/var/run/postgresql --port=5432 --username=groceries --dbname="$database" \
-  --single-transaction --file=- --file="$work_dir/restore.sql" >"$work_dir/diagnostics" 2>&1 <<'SQL'
+  --set="production=$production" --single-transaction --file=- --file="$work_dir/restore.sql" >"$work_dir/diagnostics" 2>&1 <<'SQL'
+SET LOCAL groceries.production_restore = :'production';
+
 DO $guard$
+DECLARE
+  production boolean := current_setting('groceries.production_restore')::boolean;
 BEGIN
   IF current_setting('server_version_num')::integer NOT BETWEEN 170000 AND 179999
-     OR current_setting('cluster_name') <> 'groceries_restore_rehearsal'
-     OR current_setting('listen_addresses') <> ''
+     OR (production AND current_setting('listen_addresses') <> 'localhost')
+     OR (NOT production AND (current_setting('cluster_name') <> 'groceries_restore_rehearsal'
+                            OR current_setting('listen_addresses') <> ''))
      OR inet_server_addr() IS NOT NULL
      OR NOT pg_try_advisory_xact_lock(901703)
   THEN
-    RAISE EXCEPTION 'Target is not an idle, socket-only rehearsal cluster.';
+    RAISE EXCEPTION 'Target is not an idle, local PostgreSQL 17 cluster for this restore mode.';
   END IF;
 
   IF NOT EXISTS (
        SELECT FROM pg_database
        WHERE datname = current_database() AND datdba = current_user::regrole
+         AND (NOT production OR (datname = 'groceries' AND datconnlimit = 1))
          AND NOT EXISTS (
            SELECT FROM aclexplode(coalesce(datacl, acldefault('d', datdba)))
            WHERE grantee = 0 AND privilege_type = 'CONNECT'
