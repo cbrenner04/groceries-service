@@ -50,6 +50,7 @@ STATUS = re.compile(
 )
 EXCEPTION = re.compile(r"^[A-Z]\w*(?:::[A-Z]\w*)*(?:Error|Exception|Timeout|Fault) \(")
 SMTP_EXCEPTION = re.compile(r"^(?:Caused by: )?Net::SMTP\w+ \(")
+FAILED_DELIVERY = re.compile(r"^Failed delivery of mail .*? error_class=\S+ error_message=")
 FRAME = re.compile(
     r"^\s*(?:/opt/groceries/(?:current|releases/[0-9a-f]{40})/app/)?"
     r"((?:app|lib)/(?:[a-z0-9_]+/)*[a-z0-9_]+\.rb):([1-9][0-9]{0,5})(?::in .*)?$"
@@ -85,11 +86,14 @@ def event(entry, traces):
     status = STATUS.match(line)
     if status:
         return {"event": "server_error", "status": int(status[1])}
-    if SMTP_EXCEPTION.match(line):
-        traces[request] = {"frames": 0, "mail": True}
-        return {"event": "mail_failure"}
+    if FAILED_DELIVERY.match(line) or SMTP_EXCEPTION.match(line):
+        trace = traces.setdefault(request, {"frames": 0, "mail": False})
+        if not trace["mail"]:
+            trace["mail"] = True
+            return {"event": "mail_failure"}
+        return None
     if EXCEPTION.match(line):
-        traces[request] = {"frames": 0, "mail": False}
+        traces.setdefault(request, {"frames": 0, "mail": False})
         return {"event": "rails_exception"}
     trace = traces.get(request)
     if trace:
