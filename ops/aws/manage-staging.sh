@@ -123,8 +123,11 @@ firewall_rules() {
 
 wait_for_operations() {
   local ids id operation attempt
-  ids=$(jq -er '.operations | select(length > 0 and all(.[]; (.id | type == "string" and length > 0))) | .[].id' \
-    <<<"$1") || return 1
+  ids=$(jq -er '
+    (.operations // [.operation])
+    | select(length > 0 and all(.[]; (.id | type == "string" and length > 0)))
+    | .[].id
+  ' <<<"$1") || return 1
   while IFS= read -r id; do
     for ((attempt = 0; attempt < 60; attempt++)); do
       operation=$(aws_json lightsail get-operation --operation-id "$id" 2>/dev/null) || return 1
