@@ -149,7 +149,7 @@ Resources:
                 Action:
                   - lightsail:GetInstanceAccessDetails
                   - lightsail:PutInstancePublicPorts
-                Resource: !GetAtt ProductionInstance.Arn
+                Resource: !GetAtt ProductionInstance.InstanceArn
                 Condition:
                   StringEquals:
                     aws:ResourceTag/groceries-environment: production
