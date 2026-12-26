@@ -20,8 +20,10 @@ archive=$2
 expected_digest=$3
 if [[ "$production" == true ]]; then
   [[ "$database" == groceries ]] || fail "Production mode requires the groceries database."
-  [[ "$(systemctl show --property=ActiveState --value groceries.service)" == inactive ]] ||
-    fail "Stop groceries.service before a production restore."
+  for unit in groceries.service groceries-backup.timer groceries-backup.service; do
+    [[ "$(systemctl show --property=ActiveState --value "$unit")" == inactive ]] ||
+      fail "Confirm $unit is inactive before a production restore."
+  done
 else
   [[ "$database" =~ ^groceries_staging_rehearsal_[a-z0-9_]{1,35}$ ]] ||
     fail "The database must have a groceries_staging_rehearsal_* name."
