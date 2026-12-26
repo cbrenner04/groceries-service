@@ -108,12 +108,11 @@ def event(entry, traces):
 
 
 def collect(cursor):
-    command = [
-        "/usr/bin/journalctl", "--no-pager", "--quiet", "--output=json",
-        "--since=-15 minutes",
-    ]
+    command = ["/usr/bin/journalctl", "--no-pager", "--quiet", "--output=json"]
     if cursor:
         command.extend(["--after-cursor", cursor])
+    else:
+        command.append("--since=-15 minutes")
     command.extend([
         "_SYSTEMD_UNIT=groceries.service", "+",
         "_SYSTEMD_UNIT=groceries-heartbeat.service", "+",
