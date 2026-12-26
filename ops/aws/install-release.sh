@@ -20,6 +20,17 @@ release="$root/releases/$commit"
 unit_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 exec 9>/run/lock/groceries-install-release.lock
 flock 9
+
+forbidden_env='^[[:space:]]*(export[[:space:]]+)?'
+forbidden_env+='(SENTRY_[A-Z0-9_]*|NEW_?RELIC_[A-Z0-9_]*|NRCONFIG|PAPERTRAIL_[A-Z0-9_]*)[[:space:]]*='
+if grep -Eiq "$forbidden_env" /etc/groceries/runtime.env; then
+  fail "Omit New Relic, Sentry and Papertrail settings from /etc/groceries/runtime.env on AWS."
+fi
+if grep -Riq '^[[:space:]]*[^#[:space:]].*papertrailapp\.com' \
+  /etc/rsyslog.conf /etc/rsyslog.d /etc/log_files.yml 2>/dev/null; then
+  fail "Remove Papertrail syslog forwarding from the AWS host."
+fi
+
 work_dir=$(mktemp -d "$root/.install.XXXXXX")
 trap 'rm -rf -- "$work_dir"' EXIT
 
@@ -49,10 +60,18 @@ point_link() {
 }
 
 start_and_check() {
+  local attempt pid
   systemctl restart groceries.service || return 1
   for ((attempt = 0; attempt < 45; attempt++)); do
     if systemctl is-active --quiet groceries.service &&
       curl --fail --silent --output /dev/null --max-time 2 --head http://127.0.0.1:3300/; then
+      pid=$(systemctl show --property MainPID --value groceries.service)
+      [[ "$pid" =~ ^[1-9][0-9]*$ && -r "/proc/$pid/environ" ]] || return 1
+      grep -zFxq 'NEW_RELIC_AGENT_ENABLED=false' "/proc/$pid/environ" || return 1
+      if grep -zEiq '^(SENTRY_[A-Z0-9_]*|NEW_?RELIC_LICENSE_KEY|NRCONFIG|PAPERTRAIL_[A-Z0-9_]*)=' \
+        "/proc/$pid/environ"; then
+        return 1
+      fi
       return 0
     fi
     sleep 1
@@ -61,6 +80,13 @@ start_and_check() {
 }
 
 install -o root -g root -m 0644 "$unit_dir/groceries.service" /etc/systemd/system/groceries.service
+install -d -o root -g root -m 0755 /etc/systemd/system/groceries.service.d
+cat > "$work_dir/telemetry.conf" <<'UNIT'
+[Service]
+Environment=NEW_RELIC_AGENT_ENABLED=false
+UnsetEnvironment=SENTRY_DSN NEW_RELIC_LICENSE_KEY NRCONFIG PAPERTRAIL_API_TOKEN
+UNIT
+install -o root -g root -m 0644 "$work_dir/telemetry.conf" /etc/systemd/system/groceries.service.d/telemetry.conf
 systemctl daemon-reload
 prior=$(readlink "$root/current" || true)
 point_link "releases/$commit" current
