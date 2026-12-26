@@ -48,14 +48,17 @@ RAILS_PREFIX = re.compile(
 STATUS = re.compile(
     r"^method=[A-Z]+ path=\S+ format=\S* controller=\S+ action=\S+ status=(5[0-9]{2})(?:\s|$)"
 )
-EXCEPTION = re.compile(r"^[A-Z]\w*(?:::[A-Z]\w*)*(?:Error|Exception|Timeout|Fault) \(")
+EXCEPTION = re.compile(r"^(?:Errno::[A-Z0-9]+|[A-Z]\w*(?:::[A-Z]\w*)*(?:Error|Exception|Timeout|Fault)) \(")
 SMTP_EXCEPTION = re.compile(r"^(?:Caused by: )?Net::SMTP\w+ \(")
 FAILED_DELIVERY = re.compile(r"^Failed delivery of mail .*? error_class=\S+ error_message=")
 FRAME = re.compile(
     r"^\s*(?:/opt/groceries/(?:current|releases/[0-9a-f]{40})/app/)?"
     r"((?:app|lib)/(?:[a-z0-9_]+/)*[a-z0-9_]+\.rb):([1-9][0-9]{0,5})(?::in .*)?$"
 )
-SMTP_FRAME = re.compile(r"^\s*[^\s]*net-smtp-[0-9.]+/lib/net/smtp\.rb:[0-9]+:")
+MAIL_FRAME = re.compile(
+    r"^\s*(?:actionmailer \([0-9.]+\) lib/action_mailer/|"
+    r"[^\s]+/(?:actionmailer-[0-9.]+/lib/action_mailer/|net-smtp-[0-9.]+/lib/net/smtp\.rb:[0-9]+:))"
+)
 BACKUP_FAILURE = "d9b373ed55a64feb8242e02dbe79a49c"
 
 
@@ -97,7 +100,7 @@ def event(entry, traces):
         return {"event": "rails_exception"}
     trace = traces.get(request)
     if trace:
-        if not trace["mail"] and SMTP_FRAME.match(line):
+        if not trace["mail"] and MAIL_FRAME.match(line):
             trace["mail"] = True
             return {"event": "mail_failure"}
         frame = FRAME.fullmatch(line)
