@@ -1,0 +1,22 @@
+[Unit]
+Description=Run quarterly Groceries PostgreSQL backup and missed-run check
+Requires=postgresql@17-main.service
+After=postgresql@17-main.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=groceries
+Group=groceries
+EnvironmentFile=/etc/groceries/runtime.env
+EnvironmentFile=/etc/groceries/backup.env
+LoadCredential=aws:/etc/groceries/backup.credentials
+StateDirectory=groceries-backup
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+TimeoutStartSec=900
+ExecStart=/usr/local/libexec/groceries/backup-db scheduled

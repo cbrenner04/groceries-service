@@ -1,0 +1,12 @@
+[Unit]
+Description=Schedule quarterly Groceries PostgreSQL backups and daily missed-run checks
+
+[Timer]
+# Runs daily so missed quarterly runs (Jan 1, Apr 1, Jul 1, Oct 1 UTC)
+# fail groceries-backup.service and alert within 24 hours.
+OnCalendar=*-*-* 03:00:00 UTC
+Persistent=true
+AccuracySec=5m
+
+[Install]
+WantedBy=timers.target
