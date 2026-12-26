@@ -4,7 +4,9 @@ Description: Groceries Lightsail and application monitoring in us-east-1
 # Use a separate groceries-monitoring-* stack for each host. For the disposable
 # staging trial, select the exact retained run, check its tags and expiry, and
 # install using the run's enrolled SSH host key. Leave a cleanup window before
-# the run expires. Create this stack with notifications disabled.
+# the run expires. Create this stack with notifications disabled. Leave
+# InstanceName empty until staging is ready, then set it to the verified host.
+# To replace a host, first clear InstanceName while notifications are disabled.
 #
 # Confirm the SNS subscription in the operator inbox. Confirm the regional
 # Lightsail email contact separately before enabling Lightsail notifications.
@@ -25,8 +27,9 @@ Description: Groceries Lightsail and application monitoring in us-east-1
 Parameters:
   InstanceName:
     Type: String
-    AllowedPattern: "[a-zA-Z0-9][a-zA-Z0-9_-]*[a-zA-Z0-9]"
-    Description: Existing Lightsail instance name
+    Default: ""
+    AllowedPattern: "([a-zA-Z0-9][a-zA-Z0-9_-]*[a-zA-Z0-9])?"
+    Description: Existing Lightsail instance name. Leave empty while preparing monitoring resources.
   OperatorEmail:
     Type: String
     NoEcho: true
@@ -48,6 +51,7 @@ Parameters:
     Description: Enable on the production stack that uses the groceries-transactional SES configuration set
 
 Conditions:
+  MonitorHost: !Not [!Equals [!Ref InstanceName, ""]]
   Notify: !Equals [!Ref Notifications, "enabled"]
   NotifyLightsail: !And [!Condition Notify, !Equals [!Ref LightsailContact, "confirmed"]]
   WatchSesDelivery: !Equals [!Ref MonitorSesDelivery, "enabled"]
@@ -103,6 +107,7 @@ Resources:
 
   HostStatus:
     Type: AWS::Lightsail::Alarm
+    Condition: MonitorHost
     Properties:
       AlarmName: !Sub "${AWS::StackName}-host-status"
       MonitoredResourceName: !Ref InstanceName
