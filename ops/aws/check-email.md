@@ -46,11 +46,15 @@ verification. See [SES production access](https://docs.aws.amazon.com/ses/latest
 ## Prepare SMTP access
 
 Use dedicated regional SMTP credentials backed by an IAM user with no console
-access. Grant only `ses:SendRawEmail` on
-`arn:aws:ses:us-east-1:ACCOUNT_ID:identity/groceries-app.com`, with the
-`StringEquals` condition `ses:FromAddress` limited to
+access. Grant only `ses:SendRawEmail` on these resources:
+
+- `arn:aws:ses:us-east-1:ACCOUNT_ID:identity/groceries-app.com`
+- `arn:aws:ses:us-east-1:ACCOUNT_ID:configuration-set/groceries-transactional`
+
+Use the `StringEquals` condition `ses:FromAddress` to allow
 `no-reply@groceries-app.com` and `do-not-reply@groceries-app.com`. For a
-disposable verification user, also restrict `ses:Recipients` with
+disposable verification user, also require `ses:Recipients` to be present
+with `Null: {"ses:Recipients": "false"}` and restrict it with
 `ForAllValues:StringEquals` to the approved test inboxes and the two SES
 simulator destinations listed below. Use separate credentials for deployment.
 Store credentials in the operator's secret store and inject them only into the
