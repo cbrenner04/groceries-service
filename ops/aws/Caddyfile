@@ -1,3 +1,15 @@
-api-staging.groceries-app.com {
-	reverse_proxy 127.0.0.1:3300
+(groceries-staging) {
+	api-staging.groceries-app.com {
+		reverse_proxy 127.0.0.1:3300
+	}
 }
+
+(groceries-production) {
+	api.groceries-app.com {
+		reverse_proxy https://cjb-groceries.herokuapp.com {
+			header_up Host {upstream_hostport}
+		}
+	}
+}
+
+import {$GROCERIES_CADDY_SITE:groceries-staging}
