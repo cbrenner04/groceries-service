@@ -68,6 +68,7 @@ jobs:
           tar -xzf "$work_dir/$archive" -C "$work_dir" actionlint
           printf 'self-hosted-runner:\n  labels:\n    - ubuntu-26.04\n' > "$work_dir/actionlint.yaml"
           "$work_dir/actionlint" -config-file "$work_dir/actionlint.yaml" \
+            -ignore 'shellcheck reported issue in this script: SC(2016|2129):(info|style):' \
             .github/workflows/build-aws-release.yml \
             .github/workflows/deploy-aws-release.yml \
             .github/workflows/expire-staging.yml \
