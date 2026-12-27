@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+from argparse import Namespace
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import TextIO
@@ -150,3 +151,75 @@ def require_successful_staging_attempt(repository: str, default_branch: str, run
     }
     if not isinstance(details, dict) or any(str(details.get(key)) != value for key, value in expected.items()):
         raise GitHubOutputError(error)
+
+
+def _actions_endpoint(repository: str, resource: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        raise GitHubOutputError("Set a valid GitHub repository for release deployment.")
+    return f"repos/{repository}/actions/{resource}"
+
+
+def read_actions_json(repository: str, resource: str, *, paginate: bool = False) -> object:
+    endpoint = _actions_endpoint(repository, resource)
+    options = ["--paginate", "--slurp"] if paginate else []
+    try:
+        result = subprocess.run(
+            ["gh", "api", *options, endpoint], capture_output=True, text=True, check=True, timeout=60,
+        )
+        return json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise GitHubOutputError("Could not read GitHub Actions artifact metadata.") from exc
+
+
+def download_actions_artifact(repository: str, artifact_id: str, destination: Path) -> None:
+    if not re.fullmatch(r"[1-9][0-9]*", artifact_id):
+        raise GitHubOutputError("Invalid GitHub Actions artifact ID.")
+    endpoint = _actions_endpoint(repository, f"artifacts/{artifact_id}/zip")
+    try:
+        with destination.open("xb") as handle:
+            subprocess.run(["gh", "api", endpoint], stdout=handle, stderr=subprocess.PIPE, check=True, timeout=300)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GitHubOutputError("Could not download the selected GitHub Actions artifact by ID.") from exc
+
+_ACTIVATION_STATES = {
+    "not_started", "uncertain", "succeeded", "failed", "rolled_back", "rollback_failed", "migration_refused",
+}
+_CLEANUP_STATES = {"not_started", "unverified", "verified", "failed"}
+
+
+def _summary_value(key: str, pattern: str) -> str:
+    value = os.environ.get(key, "")
+    return value if re.fullmatch(pattern, value) else "unknown"
+
+
+def handle_deploy_summary(args: Namespace) -> int:
+    production = args.target == "production"
+    name = _summary_value("AWS_PRODUCTION_INSTANCE_NAME", r"groceries-production(-[a-z0-9-]+)?")
+    title = "Production AWS release" if production else "Disposable rehearsal deployment"
+    run_format = r"[1-9][0-9]{0,29}-[1-9][0-9]{0,8}"
+    rehearsal = _summary_value("REHEARSAL_RUN_ID", run_format)
+    if not production and rehearsal != "unknown":
+        name = f"groceries-staging-{rehearsal}"
+    fields = {
+        "Target host": name,
+        "Promoted staging run": _summary_value("STAGING_RUN_ID", run_format),
+        "Run attempt": _summary_value("RUN_ATTEMPT", r"[1-9][0-9]{0,8}"),
+        "Release artifact ID": _summary_value("RELEASE_ARTIFACT_ID", r"[1-9][0-9]*"),
+        "Selected commit": _summary_value("RELEASE_COMMIT", r"[0-9a-f]{40}"),
+        "Release SHA-256": _summary_value("RELEASE_SHA256", r"[0-9a-f]{64}"),
+        "Prior commit": _summary_value("PRIOR_COMMIT", r"none|[0-9a-f]{40}"),
+        "Running commit": _summary_value("RUNNING_COMMIT", r"none|[0-9a-f]{40}"),
+    }
+    if not production:
+        fields["Forced failure"] = _summary_value("REHEARSAL_FORCE_FAILURE", r"true|false")
+    for label, key, allowed in (
+        ("Activation", "ACTIVATION", _ACTIVATION_STATES), ("Remote cleanup", "REMOTE_CLEANUP", _CLEANUP_STATES),
+        ("Firewall cleanup", "FIREWALL_CLEANUP", _CLEANUP_STATES),
+    ):
+        value = os.environ.get(key, "")
+        fields[label] = value if value in allowed else "unverified"
+    fields["Outcome"] = _summary_value("DEPLOY_OUTCOME", r"success|failure|cancelled|skipped")
+    summary = f"## {title}\n\n| Item | Value |\n| --- | --- |\n"
+    summary += "".join(f"| {label} | `{value}` |\n" for label, value in fields.items())
+    append_summary(summary)
+    return 0

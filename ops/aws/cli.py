@@ -212,12 +212,38 @@ def _staging_fallback(_args: argparse.Namespace) -> int:
     raise ValidationError("Specify a staging subcommand. Run 'bin/aws staging --help' for usage.")
 
 
+def _configure_release(parser: argparse.ArgumentParser) -> None:
+    subparsers = parser.add_subparsers(dest="release_action", metavar="ACTION", required=True)
+    select = subparsers.add_parser("select", help="Select the exact confirmed staging release.")
+    select.add_argument("--target", choices=("disposable-rehearsal", "production"), required=True)
+    select.set_defaults(_handler=_lazy_handler("ops.aws.release.select", "handle_select"))
+    validate = subparsers.add_parser("validate-target", help="Validate release target settings before AWS OIDC.")
+    validate.add_argument("--target", choices=("disposable-rehearsal", "production"), required=True)
+    validate.set_defaults(_handler=_lazy_handler("ops.aws.release.targets", "handle_validate_target"))
+    deploy = subparsers.add_parser("deploy", help="Verify and activate a release on a verified AWS target.")
+    deploy.add_argument("--target", choices=("disposable-rehearsal", "production"), required=True)
+    deploy.set_defaults(_handler=_lazy_handler("ops.aws.release.deploy", "handle_deploy"))
+    summary = subparsers.add_parser("summary", help="Publish the activation and cleanup outcomes.")
+    summary.add_argument("--target", choices=("disposable-rehearsal", "production"), required=True)
+    summary.set_defaults(_handler=_lazy_handler("ops.aws.lib.github", "handle_deploy_summary"))
+
+
+def _release_fallback(_args: argparse.Namespace) -> int:
+    raise ValidationError("Specify a release subcommand. Run 'bin/aws release --help' for usage.")
+
+
 COMMANDS: tuple[CommandSpec, ...] = (
     CommandSpec(
         name="staging",
         help="Provision, tear down and report disposable AWS staging runs.",
         configure=_configure_staging,
         handler=_staging_fallback,
+    ),
+    CommandSpec(
+        name="release",
+        help="Promote an exact tested AWS release.",
+        configure=_configure_release,
+        handler=_release_fallback,
     ),
 )
 
