@@ -22,6 +22,8 @@ COMMIT_PATTERN = re.compile(r"[0-9a-f]{40}")
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 ARTIFACT_ID_PATTERN = re.compile(r"[1-9][0-9]*")
 CONNECTION_FILE = "staging-connection.json"
+# Match the exclusive limit in staging/report.py and the local E2E reader.
+MAX_CONNECTION_ARTIFACT_BYTES = 4096
 RELEASE_FILES = ("release.tar.gz", "COMMIT", "release.tar.gz.sha256")
 
 
@@ -85,8 +87,8 @@ def read_connection(repository: str, run_id: str) -> dict:
         try:
             with zipfile.ZipFile(path) as archive:
                 _check_zip_entries(archive, (CONNECTION_FILE,))
-                if archive.getinfo(CONNECTION_FILE).file_size > 16_384:
-                    raise ArtifactError("Staging connection metadata is too large.")
+                if archive.getinfo(CONNECTION_FILE).file_size >= MAX_CONNECTION_ARTIFACT_BYTES:
+                    raise ArtifactError("Staging connection metadata must be smaller than 4096 bytes.")
                 connection = json.loads(archive.read(CONNECTION_FILE))
         except ArtifactError:
             raise

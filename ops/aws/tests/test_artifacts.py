@@ -67,6 +67,27 @@ class ArtifactTest(OfflineTestCase):
         ):
             artifacts.read_connection(REPOSITORY, RUN)
 
+    def test_connection_zip_respects_the_staging_report_byte_limit(self):
+        entries = [{"name": "staging-connection-123-2", "id": 42, "expired": False}]
+        connection = {"run_id": RUN}
+        payload = json.dumps(connection).encode()
+        for size in (4095, 4096, 4097):
+            with (
+                self.subTest(size=size),
+                mock.patch.object(github, "read_actions_json", return_value=[{"artifacts": entries}]),
+                mock.patch.object(
+                    github, "download_actions_artifact",
+                    side_effect=lambda repo, artifact_id, path: self.zip(
+                        path, [("staging-connection.json", payload.ljust(size))]
+                    ),
+                ),
+            ):
+                if size < 4096:
+                    self.assertEqual(artifacts.read_connection(REPOSITORY, RUN), connection)
+                else:
+                    with self.assertRaisesRegex(artifacts.ArtifactError, "4096"):
+                        artifacts.read_connection(REPOSITORY, RUN)
+
     def test_rejects_substituted_metadata(self):
         valid = {"id": 456, "expired": False, "workflow_run": {"id": 123}, "name": f"groceries-service-{COMMIT}-2"}
         for change in (
