@@ -1,12 +1,19 @@
 # AWS Automation Contracts (Baseline `2d80c07`)
 
 This document records the baseline automation contracts for `groceries-service` at commit `2d80c07` before the Python
-refactor series (`specs/active/aws-automation-refactor/`). It distinguishes **current baseline behavior** from
-**known differences** to resolve deliberately in later specs.
+refactor series ([`specs/active/aws-automation-refactor/TODO.md`](../../../specs/active/aws-automation-refactor/TODO.md),
+workspace-relative). It distinguishes **current baseline behavior** from **known differences** to resolve deliberately
+in later specs.
 
 Baseline totals: **7 GitHub Actions workflows** and **17 shell scripts** (4,157 lines), plus 1 Python enrollment
 helper (`staging-host-key.py`), 1 pip pin file (`staging-host-requirements.txt`), 5 CloudFormation templates, 3 systemd
 unit files, 1 `Caddyfile`, and 6 operational/historical runbooks.
+
+- [1. Callers, Execution Environments, and Payloads](#1-callers-execution-environments-and-payloads)
+- [2. Public Interfaces and Consumer Contracts](#2-public-interfaces-and-consumer-contracts) (workflow matrix, artifacts, consumers, host services)
+- [3. Failure Matrix and Cleanup Policies](#3-failure-matrix-and-cleanup-policies) (cleanup policies, SSH firewall/targets, failure table)
+- [4. Known Baseline Differences (Current Behavior vs Later Corrections)](#4-known-baseline-differences-current-behavior-vs-later-corrections)
+- [5. Compatibility Check Assignment (Specs 02-10)](#5-compatibility-check-assignment-specs-02-10)
 
 ---
 
@@ -26,6 +33,8 @@ unit files, 1 `Caddyfile`, and 6 operational/historical runbooks.
 | **Historical cutover & retirement docs** | `check-email.md`, `legacy-routing.md`, `cutover.md`, `retirement.md` | SES verification, Heroku proxy compatibility, production data cutover, and Heroku retirement |
 
 ### 1.2 Baseline Shell Scripts and Helpers (17 Shell + 2 Support Files)
+
+Line counts below are a frozen snapshot at baseline commit `2d80c07`.
 
 | File | Lines | Runs On | Primary Caller(s) | Purpose |
 | --- | ---: | --- | --- | --- |
@@ -138,6 +147,8 @@ Action SHA pins used across AWS workflows (all preserved):
 | `.github/workflows/expire-staging.yml` (`Expire AWS staging runs`) | `schedule` (`cron: "19 * * * *"`), `workflow_dispatch` | `contents: read`, `id-token: write` | Checks out trigger ref (no `if:` branch guard at baseline; scheduled runs use default branch) | `expire` (`staging-cleanup`, `groceries-staging-cleanup`, 900s, `staging-expiry-<run>-<attempt>`) | None | None | `expire-aws-staging` (`cancel-in-progress: false`, independent of deploy group); 15m | Continues past individual candidate failures, exits `1`, next hourly pass retries |
 | `.github/workflows/verify-staging-access.yml` (`Verify AWS staging access`) | `workflow_dispatch` | Workflow `{}`; job `id-token: write` | `if: github.ref == refs/heads/<default_branch>`; no checkout | Matrix `verify-role` (`fail-fast: false`): `staging` (`groceries-staging-deploy`) and `staging-cleanup` (`groceries-staging-cleanup`), 900s, `staging-access-<run>-<attempt>` | None | Step summary (`OIDC role assumption passed.`) | None; 5m | Manual re-dispatch |
 | `.github/workflows/deploy-aws-release.yml` (`Deploy AWS release`) | `workflow_dispatch` | `actions: read`, `contents: read`, `id-token: write` | `select-release`: `if: github.ref == refs/heads/<default_branch>` (no checkout); deploy jobs check out `github.sha` | `select-release` (no env/OIDC) → `deploy-rehearsal` (`staging`, `groceries-staging-deploy`, 1800s, `staging-rehearsal-deploy-<run>-<attempt>`) OR `deploy-production` (`production` protected approval env, `groceries-production-deploy`, 1800s, `production-deploy-<run>-<attempt>`) | `target` (`disposable-rehearsal` \| `production`, default `disposable-rehearsal`), `staging_run_id` (required), `confirm_local_e2e_passed` (bool, default `false`, required), `rehearsal_run_id` (rehearsal only), `rehearsal_force_failure` (bool, default `false`, rehearsal only) | `select-release`: `staging_run_id`, `run_number`, `run_attempt`, `service_commit`, `release_artifact_id`, `release_sha256`; deploy steps: `prior_commit`, `running_commit`, `deploy_ok` | `deploy-rehearsal`: `groceries-aws-staging`; `deploy-production`: `groceries-aws-production-deploy` (both `cancel-in-progress: false`); `select` 10m, deploy 25m | Re-dispatch after investigating failure; host-side rollback preserves prior release without DB changes |
+
+*Note: `<default_branch>` in workflow expressions refers to `github.event.repository.default_branch` (currently `master` for this repository).*
 
 Required GitHub environment variables (validated before OIDC in every AWS workflow):
 - `staging`: `AWS_STAGING_ROLE_ARN` (`arn:aws:iam::<12-digits>:role/groceries-staging-deploy`), `AWS_STAGING_HOSTED_ZONE_ID` (`^Z[A-Z0-9]+$`), plus for `run-staging.yml`: `AWS_STAGING_HOST_KEY_BUCKET`, `AWS_STAGING_TLS_BUCKET` (`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`).
@@ -264,7 +275,7 @@ explicitly rather than changing behavior silently:
 
 ---
 
-## 5. Compatibility Check Assignment (Specs 02–10)
+## 5. Compatibility Check Assignment (Specs 02-10)
 
 Every workflow, artifact contract, host service, and external consumer has a compatibility check assigned below:
 
