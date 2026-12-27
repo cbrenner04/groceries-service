@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import argparse
+import json
 import os
 import re
 import secrets
@@ -18,6 +20,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
+from ops.aws import cli
 from ops.aws.lib import firewall, lightsail, route53, ssh
 
 AWS_DIR = Path(__file__).resolve().parents[1]
@@ -528,11 +531,22 @@ def create_staging_host(
     )
 
 
+def revalidate_staging_host(
+    lightsail_client: Any, expected: lightsail.StagingOwnership,
+) -> None:
+    current = lightsail.get_instance(lightsail_client, expected.name)
+    if current.instance is None:
+        raise lightsail.LightsailOwnershipError(f"Staging host {expected.name} disappeared before the operation.")
+    lightsail.confirm_staging_identity(expected, current.instance)
+
+
 def delete_staging_host(
     lightsail_client: Any,
     run_id: str,
     *,
     github_run_attempt: bool = True,
+    expected: lightsail.StagingOwnership | None = None,
+    expected_ip: str | None = None,
     max_attempts: int = 60,
     poll_interval: float = 3.0,
     sleep: Callable[[float], None] = time.sleep,
@@ -547,13 +561,16 @@ def delete_staging_host(
         return HostDeleteOutcome.ALREADY_ABSENT
 
     try:
-        lightsail.extract_staging_ownership(
-            lookup.instance,
-            expected_run_id=run_id,
-            github_run_attempt=github_run_attempt,
-            require_running=False,
-            require_unexpired=False,
-        )
+        if expected is None:
+            current = lightsail.extract_staging_ownership(
+                lookup.instance, expected_run_id=run_id, github_run_attempt=github_run_attempt,
+            )
+        else:
+            if expected.name != instance_name:
+                raise lightsail.LightsailOwnershipError("Deletion target does not match the expected host name.")
+            current = lightsail.confirm_staging_identity(expected, lookup.instance)
+        if expected_ip is not None and current.public_ip != expected_ip:
+            raise lightsail.LightsailOwnershipError("Host public IPv4 no longer matches the expected address.")
     except lightsail.LightsailOwnershipError as exc:
         raise HostDeletionError(
             f"Refusing to delete {instance_name}: {exc}"
@@ -590,3 +607,45 @@ def delete_staging_host(
             sleep(poll_interval)
 
     raise HostDeletionError(f"Timed out waiting for deletion of run {run_id}.")
+
+
+def handle_host_create(args: argparse.Namespace) -> int:
+    try:
+        run_id = lightsail.validate_general_run_id(args.run_id)
+    except lightsail.LightsailOwnershipError as exc:
+        raise cli.ValidationError(str(exc)) from exc
+
+    ip, separator, prefix = args.ssh_ipv4_cidr.partition("/")
+    if not separator or prefix != "32":
+        raise cli.CliError("SSH ingress requires a single IPv4 /32.")
+    bucket = os.environ.get("AWS_STAGING_HOST_KEY_BUCKET", "")
+    pin = os.environ.get("STAGING_KNOWN_HOSTS_FILE", "")
+    if not pin:
+        raise cli.CliError("Set STAGING_KNOWN_HOSTS_FILE to an unused path.")
+    known_hosts_path = args.cwd / pin
+
+    def announce_creation() -> None:
+        print(f"Provisioning Lightsail run {run_id}, expiring at {args.expires_at}", file=sys.stderr)
+
+    try:
+        result = create_staging_host(
+            lightsail.make_lightsail_client(), make_s3_client(), run_id=run_id, expiry=args.expires_at,
+            runner_ipv4=ip, bundle=args.bundle, host_key_bucket=bucket, known_hosts_path=known_hosts_path,
+            before_create=announce_creation,
+        )
+    except (StagingHostError, OSError) as exc:
+        raise cli.CliError(str(exc), secrets=(ip,)) from exc
+    print(json.dumps({"instance_id": result.instance_id, "ip": result.ip, "expiry": result.expiry, "run_id": run_id}))
+    return cli.EXIT_OK
+
+
+def handle_host_delete(args: argparse.Namespace) -> int:
+    try:
+        run_id = lightsail.validate_general_run_id(args.run_id)
+    except lightsail.LightsailOwnershipError as exc:
+        raise cli.ValidationError(str(exc)) from exc
+    try:
+        delete_staging_host(lightsail.make_lightsail_client(), run_id, github_run_attempt=False)
+    except HostDeletionError as exc:
+        raise cli.CliError(str(exc)) from exc
+    return cli.EXIT_OK

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import argparse
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,7 @@ from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError
 
+from ops.aws import cli
 from ops.aws.lib import firewall, lightsail, route53, ssh
 from ops.aws.staging import host
 
@@ -436,3 +439,41 @@ def publish_staging_proxy(
                         sys.stderr.write("Could not clear the temporary proxy files on the disposable host.\n")
     except ssh.SshError as exc:
         raise ProxyError(f"SSH proxy configuration failed: {exc}") from exc
+
+
+def handle_dns(args: argparse.Namespace) -> int:
+    removing = args.dns_action == "remove"
+    try:
+        zone = route53.validate_hosted_zone_id(os.environ.get("AWS_STAGING_HOSTED_ZONE_ID", ""))
+        ip = firewall.validate_public_ipv4(os.environ.get("STAGING_IPV4", ""))
+        name = host.instance_name_for_run(args.run_id)
+        ls = lightsail.make_lightsail_client()
+        lookup = lightsail.get_instance(ls, name)
+        if lookup.instance is None:
+            if removing:
+                return cli.EXIT_OK
+            raise ProxyError("Could not confirm the staging host.")
+
+        expected = lightsail.extract_staging_ownership(
+            lookup.instance, expected_run_id=args.run_id, require_running=not removing, require_unexpired=not removing,
+        )
+        if expected.public_ip != ip:
+            raise ProxyError("Refusing DNS or TLS operation without a matching staging host.")
+
+        if args.dns_action == "verify":
+            verify_https_and_cors(ip, run_id=args.run_id)
+            print(f"Trusted staging HTTPS and CORS verified for {args.run_id}.")
+            return cli.EXIT_OK
+
+        dns = route53.make_route53_client()
+        if removing:
+            route53.delete_owned_a_record(dns, zone, ip, revalidate=lambda: host.revalidate_staging_host(ls, expected))
+        else:
+            if shutil.which("dig") is None:
+                raise ProxyError("Install dig on the staging runner before publishing DNS.")
+            _, change_id = route53.create_a_record(dns, zone, ip)
+            route53.wait_for_propagation(dns, change_id, expected_ipv4=ip, resolve_a=default_resolve_a)
+            print(f"Route 53 points to staging run {args.run_id}.")
+    except (firewall.FirewallError, lightsail.LightsailError, route53.Route53Error, ProxyError) as exc:
+        raise cli.CliError(str(exc)) from exc
+    return cli.EXIT_OK

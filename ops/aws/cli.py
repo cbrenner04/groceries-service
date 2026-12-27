@@ -172,6 +172,41 @@ def _configure_staging(parser: argparse.ArgumentParser) -> None:
     summary.add_argument("--mask-secret", action="append", default=[])
     summary.set_defaults(_handler=_lazy_handler("ops.aws.staging.report", "handle_summary"))
 
+    validate_request = subparsers.add_parser("validate-request", help="Validate a staging management dispatch.")
+    validate_request.set_defaults(_handler=_lazy_handler("ops.aws.staging.authorize", "handle_validate_request"))
+
+    authorize = subparsers.add_parser("authorize", help="Replace SSH access for one staging attempt.")
+    authorize.add_argument("run_id", nargs="?")
+    authorize.add_argument("operator_ipv4", nargs="?")
+    authorize.set_defaults(_handler=_lazy_handler("ops.aws.staging.authorize", "handle_authorize"))
+
+    stop = subparsers.add_parser("stop", help="Stop one staging attempt after confirming DNS absence.")
+    stop.add_argument("run_id", nargs="?")
+    stop.set_defaults(_handler=_lazy_handler("ops.aws.staging.stop", "handle_stop"))
+
+    validate_cleanup = subparsers.add_parser("validate-cleanup", help="Validate the staging cleanup role and zone.")
+    validate_cleanup.set_defaults(_handler=_lazy_handler("ops.aws.staging.expire", "handle_validate_cleanup"))
+
+    expire = subparsers.add_parser("expire", help="Clean up expired staging runs.")
+    expire.set_defaults(_handler=_lazy_handler("ops.aws.staging.expire", "handle_expire"))
+
+    host = subparsers.add_parser("host", help="Create or delete a disposable staging host.")
+    host_actions = host.add_subparsers(dest="host_action", metavar="ACTION", required=True)
+    create = host_actions.add_parser("create", help="Create a disposable staging host and enroll its SSH pin.")
+    create.add_argument("run_id")
+    create.add_argument("expires_at")
+    create.add_argument("ssh_ipv4_cidr")
+    create.add_argument("bundle", nargs="?", choices=("nano_3_0", "micro_3_0"), default="nano_3_0")
+    create.set_defaults(_handler=_lazy_handler("ops.aws.staging.host", "handle_host_create"))
+    delete = host_actions.add_parser("delete", help="Delete a verified disposable staging host.")
+    delete.add_argument("run_id")
+    delete.set_defaults(_handler=_lazy_handler("ops.aws.staging.host", "handle_host_delete"))
+
+    dns = subparsers.add_parser("dns", help="Publish, verify or remove staging DNS.")
+    dns.add_argument("dns_action", choices=("publish", "verify", "remove"))
+    dns.add_argument("run_id")
+    dns.set_defaults(_handler=_lazy_handler("ops.aws.staging.proxy", "handle_dns"))
+
 
 def _staging_fallback(_args: argparse.Namespace) -> int:
     raise ValidationError("Specify a staging subcommand. Run 'bin/aws staging --help' for usage.")
