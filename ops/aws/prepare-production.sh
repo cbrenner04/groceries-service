@@ -480,6 +480,8 @@ for repo_file in \
   groceries-backup.timer; do
   upload_file "$script_dir/$repo_file" "$repo_file"
 done
+upload_file "$script_dir/backup/storage.py" backup-storage.py
+upload_file "$script_dir/monitoring/send_monitoring.py" send-monitoring.py
 
 # Step 2b, Step 3 (host side) & Step 4a: Bootstrap, install release, configure maintenance HTTPS,
 # install monitoring and backup scheduling, and check local isolation on the host.
@@ -561,6 +563,7 @@ systemctl reload-or-restart caddy.service
 
 # Install backup command, systemd units, environment and credentials.
 install -d -m 0755 /usr/local/libexec/groceries
+install -o root -g root -m 0644 "$work/backup-storage.py" /usr/local/libexec/groceries/backup-storage.py
 install -o root -g root -m 0755 "$work/backup-db.sh" /usr/local/libexec/groceries/backup-db
 install -o root -g root -m 0644 "$work/groceries-backup.service" /etc/systemd/system/groceries-backup.service
 install -o root -g root -m 0644 "$work/groceries-backup.timer" /etc/systemd/system/groceries-backup.timer
