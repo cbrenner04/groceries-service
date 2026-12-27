@@ -27,3 +27,8 @@ spec/examples.txt
 
 # don't commit the brakeman log
 brakeman-report.json
+
+# AWS automation Python runtime
+/.venv
+/ops/aws/**/__pycache__/
+/ops/aws/**/*.py[cod]

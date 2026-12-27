@@ -14,6 +14,7 @@ unit files, 1 `Caddyfile`, and 6 operational/historical runbooks.
 - [3. Failure Matrix and Cleanup Policies](#3-failure-matrix-and-cleanup-policies) (cleanup policies, SSH firewall/targets, failure table)
 - [4. Known Baseline Differences (Current Behavior vs Later Corrections)](#4-known-baseline-differences-current-behavior-vs-later-corrections)
 - [5. Compatibility Check Assignment (Specs 02-10)](#5-compatibility-check-assignment-specs-02-10)
+- [6. Local Python CLI and Offline Tests](#6-local-python-cli-and-offline-tests)
 
 ---
 
@@ -291,3 +292,46 @@ Every workflow, artifact contract, host service, and external consumer has a com
 | `.github/workflows/verify-staging-access.yml` & `.github/workflows/ci.yml` (preserved unchanged) | 02, 10 | `actionlint` in `test-aws-automation.yml` (02); `test_workflow_contracts.py` (10); existing Ruby CI (`bundle exec rubocop && bundle exec rspec`) |
 | `backup-db.sh`, `install-monitoring.sh`, `restore-db.sh`, host install manifest | 08 | `ops/aws/tests/test_backup.py`, `test_monitoring.py`, `test_restore_guards.py`, `test_host_install.py` (SQL restore remains isolated rehearsal per `restore-rehearsal.md`) |
 | `prepare-production.sh`, `measure-host.sh`, `Caddyfile`, migration runbooks | 09, 10 | Read-only disposition review in `ops/aws/README.md` (09); linked from final operating runbook (10) |
+
+---
+
+## 6. Local Python CLI and Offline Tests
+
+AWS automation Python code runs on Python 3.12 with the single `boto3` pin in
+`ops/aws/staging-host-requirements.txt` (referenced by `ops/aws/requirements.txt`).
+
+### Local Setup
+
+From the `groceries-service` root:
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r ops/aws/requirements.txt
+```
+
+GitHub Actions runners call `ops/aws/setup-runner.sh` before OIDC to create an isolated Python 3.12 virtual
+environment under `$RUNNER_TEMP/aws-automation-venv` and expose its `bin` directory via `GITHUB_PATH` without
+modifying system Python.
+
+### Command Help
+
+Invoke the CLI launcher by repository path. Never add the repository `bin` directory to `PATH` (it would shadow
+the AWS CLI). `bin/aws` is excluded from packaged release artifacts.
+
+```bash
+./bin/aws --help
+```
+
+### Offline Tests and Static Checks
+
+Run the credential-free unit test suite, shell syntax checks, and workflow lint from the `groceries-service` root:
+
+```bash
+python -m unittest discover -s ops/aws/tests -p 'test_*.py' -v
+bash -n bin/aws ops/aws/setup-runner.sh ops/aws/build-release.sh
+actionlint .github/workflows/test-aws-automation.yml
+```
+
+Offline tests disable EC2 metadata, isolate AWS config/credentials files to empty temporary paths, block unexpected
+network and subprocess calls, and use synthetic credentials with `botocore.stub.Stubber`.
