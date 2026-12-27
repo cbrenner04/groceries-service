@@ -330,8 +330,19 @@ Run the credential-free unit test suite, shell syntax checks, and workflow lint 
 ```bash
 python -m unittest discover -s ops/aws/tests -p 'test_*.py' -v
 bash -n bin/aws ops/aws/setup-runner.sh ops/aws/build-release.sh
-actionlint .github/workflows/test-aws-automation.yml
+actionlint \
+  -config-file <(printf 'self-hosted-runner:\n  labels:\n    - ubuntu-26.04\n') \
+  -ignore 'shellcheck reported issue in this script: SC(2016|2129):(info|style):' \
+  .github/workflows/build-aws-release.yml \
+  .github/workflows/deploy-aws-release.yml \
+  .github/workflows/expire-staging.yml \
+  .github/workflows/manage-staging.yml \
+  .github/workflows/run-staging.yml \
+  .github/workflows/test-aws-automation.yml \
+  .github/workflows/verify-staging-access.yml
 ```
 
 Offline tests disable EC2 metadata, isolate AWS config/credentials files to empty temporary paths, block unexpected
-network and subprocess calls, and use synthetic credentials with `botocore.stub.Stubber`.
+network and subprocess calls, and use synthetic credentials with `botocore.stub.Stubber`. The `actionlint` command
+above matches `.github/workflows/test-aws-automation.yml` (all seven AWS workflows, keeping `.github/workflows/ci.yml`
+independent).
