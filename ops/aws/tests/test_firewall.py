@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import unittest
 from typing import Any
+from unittest import mock
+
+from botocore.exceptions import ReadTimeoutError
 
 from ops.aws.lib import firewall
 from ops.aws.tests import support
 
 INSTANCE_NAME = "groceries-staging-51983795968-1"
+INSTANCE_ARN = "arn:aws:lightsail:us-east-1:123456789012:Instance/inst-1"
+REPLACEMENT_ARN = "arn:aws:lightsail:us-east-1:123456789012:Instance/inst-replacement"
 OPERATOR_IP = "1.1.1.1"
 SECOND_OPERATOR_IP = "8.8.8.8"
 RUNNER_IP = "52.20.10.5"
@@ -34,11 +39,23 @@ def _port(
     return entry
 
 
-def _instance_with_ports(ports: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
+def _instance_with_ports(
+    ports: list[dict[str, Any]],
+    *,
+    arn: str = INSTANCE_ARN,
+    public_ip: str | None = None,
+    tags: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    instance: dict[str, Any] = {
         "name": INSTANCE_NAME,
+        "arn": arn,
         "networking": {"ports": ports},
     }
+    if public_ip is not None:
+        instance["publicIpAddress"] = public_ip
+    if tags is not None:
+        instance["tags"] = tags
+    return instance
 
 
 class TestPublicIpv4AndRulePlanning(support.OfflineTestCase):
@@ -251,6 +268,12 @@ class TestFirewallMutationsAndRestoration(support.OfflineTestCase):
         for should_fail in (False, True):
             with self.subTest(should_fail=should_fail):
                 client, stubber = support.make_stubbed_client("lightsail")
+                # Pre-mutation identity & rule capture
+                stubber.add_response(
+                    "get_instance",
+                    {"instance": _instance_with_ports(original_ports)},
+                    {"instanceName": INSTANCE_NAME},
+                )
                 # Open
                 stubber.add_response(
                     "put_instance_public_ports",
@@ -267,7 +290,12 @@ class TestFirewallMutationsAndRestoration(support.OfflineTestCase):
                     {"instance": _instance_with_ports(updated_ports)},
                     {"instanceName": INSTANCE_NAME},
                 )
-                # Restore
+                # Pre-restore revalidation + Restore
+                stubber.add_response(
+                    "get_instance",
+                    {"instance": _instance_with_ports(updated_ports)},
+                    {"instanceName": INSTANCE_NAME},
+                )
                 stubber.add_response(
                     "put_instance_public_ports",
                     {"operation": {"id": "op-restore", "status": "Started"}},
@@ -320,6 +348,11 @@ class TestFirewallMutationsAndRestoration(support.OfflineTestCase):
 
         client, stubber = support.make_stubbed_client("lightsail")
         stubber.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(original_ports)},
+            {"instanceName": INSTANCE_NAME},
+        )
+        stubber.add_response(
             "put_instance_public_ports",
             {"operation": {"id": "op-open", "status": "Started"}},
             {"instanceName": INSTANCE_NAME, "portInfos": updated_ports},
@@ -328,6 +361,11 @@ class TestFirewallMutationsAndRestoration(support.OfflineTestCase):
             "get_operation",
             {"operation": {"id": "op-open", "status": "Succeeded", "isTerminal": True}},
             {"operationId": "op-open"},
+        )
+        stubber.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(updated_ports)},
+            {"instanceName": INSTANCE_NAME},
         )
         stubber.add_response(
             "get_instance",
@@ -357,6 +395,7 @@ class TestFirewallMutationsAndRestoration(support.OfflineTestCase):
 
         self.assertTrue(deploy_completed)
         self.assertIsNone(ctx.exception.original_error)
+        self.assertIn("verify ingress", str(ctx.exception).lower())
         self.assertNotIn(OPERATOR_IP, str(ctx.exception))
         self.assertNotIn(RUNNER_IP, str(ctx.exception))
         stubber.assert_no_pending_responses()
@@ -368,6 +407,11 @@ class TestFirewallMutationsAndRestoration(support.OfflineTestCase):
 
         client, stubber = support.make_stubbed_client("lightsail")
         stubber.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(original_ports)},
+            {"instanceName": INSTANCE_NAME},
+        )
+        stubber.add_response(
             "put_instance_public_ports",
             {"operation": {"id": "op-open", "status": "Started"}},
             {"instanceName": INSTANCE_NAME, "portInfos": updated_ports},
@@ -376,6 +420,11 @@ class TestFirewallMutationsAndRestoration(support.OfflineTestCase):
             "get_operation",
             {"operation": {"id": "op-open", "status": "Succeeded", "isTerminal": True}},
             {"operationId": "op-open"},
+        )
+        stubber.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(updated_ports)},
+            {"instanceName": INSTANCE_NAME},
         )
         stubber.add_response(
             "get_instance",
@@ -407,6 +456,7 @@ class TestFirewallMutationsAndRestoration(support.OfflineTestCase):
                     raise body_error
 
         self.assertIs(ctx.exception.original_error, body_error)
+        self.assertIn("verify ingress", str(ctx.exception).lower())
         self.assertNotIn(RUNNER_IP, str(ctx.exception))
         stubber.assert_no_pending_responses()
 
@@ -431,7 +481,7 @@ class TestFirewallMutationsAndRestoration(support.OfflineTestCase):
                 self.assertEqual(active, already_rules)
         noop_stubber.assert_no_pending_responses()
 
-        # If effective rule verification fails after put_instance_public_ports, original rules are still restored.
+        # If effective rule verification times out and delayed visibility shows temporary rules, restore runs.
         original_ports = [_port(22, [f"{OPERATOR_IP}/32"]), _port(80, ["0.0.0.0/0"]), _port(443, ["0.0.0.0/0"])]
         updated_ports = [
             _port(22, [f"{OPERATOR_IP}/32", f"{RUNNER_IP}/32"]),
@@ -440,6 +490,11 @@ class TestFirewallMutationsAndRestoration(support.OfflineTestCase):
         ]
         original_rules = firewall.normalize_firewall_rules(original_ports)
         client, stubber = support.make_stubbed_client("lightsail")
+        stubber.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(original_ports)},
+            {"instanceName": INSTANCE_NAME},
+        )
         stubber.add_response(
             "put_instance_public_ports",
             {"operation": {"id": "op-open", "status": "Started"}},
@@ -455,7 +510,17 @@ class TestFirewallMutationsAndRestoration(support.OfflineTestCase):
             {"instance": _instance_with_ports(original_ports)},
             {"instanceName": INSTANCE_NAME},
         )
-        # Restoration runs automatically in finally.
+        # Recovery polling: first read still original, second read shows temporary rules -> restore runs.
+        stubber.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(original_ports)},
+            {"instanceName": INSTANCE_NAME},
+        )
+        stubber.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(updated_ports)},
+            {"instanceName": INSTANCE_NAME},
+        )
         stubber.add_response(
             "put_instance_public_ports",
             {"operation": {"id": "op-restore", "status": "Started"}},
@@ -485,6 +550,523 @@ class TestFirewallMutationsAndRestoration(support.OfflineTestCase):
                 ):
                     self.fail("Body must not execute when opening SSH failed verification")
         stubber.assert_no_pending_responses()
+
+
+class TestTemporarySshRecovery(support.OfflineTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.original_ports = [_port(22, [f"{OPERATOR_IP}/32"]), _port(80, ["0.0.0.0/0"]), _port(443, ["0.0.0.0/0"])]
+        self.updated_ports = [
+            _port(22, [f"{OPERATOR_IP}/32", f"{RUNNER_IP}/32"]),
+            _port(80, ["0.0.0.0/0"]),
+            _port(443, ["0.0.0.0/0"]),
+        ]
+        self.concurrent_ports = [
+            _port(22, [f"{SECOND_OPERATOR_IP}/32"]),
+            _port(80, ["0.0.0.0/0"]),
+            _port(443, ["0.0.0.0/0"]),
+        ]
+        self.original_rules = firewall.normalize_firewall_rules(self.original_ports)
+
+    def test_read_timeout_immediate_and_delayed_visibility_restores_and_keeps_original_error(self) -> None:
+        for delayed_reads in (0, 2):
+            with self.subTest(delayed_reads=delayed_reads):
+                self.clock.sleeps.clear()
+                client, stubber = support.make_stubbed_client("lightsail")
+                calls: list[str] = []
+                body_ran = False
+
+                # Pre-mutation read + recovery reads + restore confirmation
+                stubber.add_response(
+                    "get_instance",
+                    {"instance": _instance_with_ports(self.original_ports)},
+                    {"instanceName": INSTANCE_NAME},
+                )
+                for _ in range(delayed_reads):
+                    stubber.add_response(
+                        "get_instance",
+                        {"instance": _instance_with_ports(self.original_ports)},
+                        {"instanceName": INSTANCE_NAME},
+                    )
+                stubber.add_response(
+                    "get_instance",
+                    {"instance": _instance_with_ports(self.updated_ports)},
+                    {"instanceName": INSTANCE_NAME},
+                )
+                stubber.add_response(
+                    "get_operation",
+                    {"operation": {"id": "op-restore", "status": "Succeeded", "isTerminal": True}},
+                    {"operationId": "op-restore"},
+                )
+                stubber.add_response(
+                    "get_instance",
+                    {"instance": _instance_with_ports(self.original_ports)},
+                    {"instanceName": INSTANCE_NAME},
+                )
+
+                orig_get_instance = client.get_instance
+                put_count = 0
+
+                def traced_get_instance(**kwargs: Any) -> Any:
+                    calls.append("get_instance")
+                    return orig_get_instance(**kwargs)
+
+                def fake_put_ports(**kwargs: Any) -> Any:
+                    nonlocal put_count
+                    put_count += 1
+                    calls.append(f"put:{put_count}")
+                    if put_count == 1:
+                        self.assertEqual(kwargs["portInfos"], self.updated_ports)
+                        raise ReadTimeoutError(endpoint_url="https://lightsail.us-east-1.amazonaws.com")
+                    self.assertEqual(kwargs["portInfos"], self.original_ports)
+                    return {"operation": {"id": "op-restore", "status": "Started"}}
+
+                with (
+                    stubber,
+                    mock.patch.object(client, "get_instance", side_effect=traced_get_instance),
+                    mock.patch.object(client, "put_instance_public_ports", side_effect=fake_put_ports),
+                ):
+                    with self.assertRaisesRegex(firewall.FirewallOperationError, "transport failure"):
+                        with firewall.temporary_ssh_access(
+                            client,
+                            INSTANCE_NAME,
+                            self.original_rules,
+                            RUNNER_IP,
+                            require_existing_ssh=True,
+                            recovery_max_attempts=3,
+                            recovery_poll_interval=2.0,
+                            sleep=self.clock.sleep,
+                        ):
+                            body_ran = True
+
+                self.assertFalse(body_ran)
+                self.assertEqual(put_count, 2)
+                expected_calls = [
+                    "get_instance",
+                    "put:1",
+                    *(["get_instance"] * (delayed_reads + 1)),
+                    "put:2",
+                    "get_instance",
+                ]
+                self.assertEqual(calls, expected_calls)
+                self.assertEqual(self.clock.sleeps, [2.0] * delayed_reads)
+                stubber.assert_no_pending_responses()
+
+    def test_read_timeout_unchanged_rules_polls_bounded_times_and_skips_redundant_write(self) -> None:
+        client, stubber = support.make_stubbed_client("lightsail")
+        put_calls: list[Any] = []
+        body_ran = False
+
+        # 1 pre-mutation read + 3 recovery reads (must not conclude after 1 unchanged read).
+        for _ in range(4):
+            stubber.add_response(
+                "get_instance",
+                {"instance": _instance_with_ports(self.original_ports)},
+                {"instanceName": INSTANCE_NAME},
+            )
+
+        def timeout_put(**kwargs: Any) -> Any:
+            put_calls.append(kwargs)
+            raise ReadTimeoutError(endpoint_url="https://lightsail.us-east-1.amazonaws.com")
+
+        with stubber, mock.patch.object(client, "put_instance_public_ports", side_effect=timeout_put):
+            with self.assertRaisesRegex(firewall.FirewallOperationError, "transport failure"):
+                with firewall.temporary_ssh_access(
+                    client,
+                    INSTANCE_NAME,
+                    self.original_rules,
+                    RUNNER_IP,
+                    require_existing_ssh=True,
+                    recovery_max_attempts=3,
+                    recovery_poll_interval=1.5,
+                    sleep=self.clock.sleep,
+                ):
+                    body_ran = True
+
+        self.assertFalse(body_ran)
+        self.assertEqual(len(put_calls), 1)
+        self.assertEqual(self.clock.sleeps, [1.5, 1.5])
+        stubber.assert_no_pending_responses()
+
+        with self.assertRaises(ValueError):
+            with firewall.temporary_ssh_access(
+                client,
+                INSTANCE_NAME,
+                self.original_rules,
+                RUNNER_IP,
+                recovery_max_attempts=1,
+            ):
+                pass
+
+    def test_malformed_acknowledgments_recover_if_temporary_rules_appear(self) -> None:
+        for bad_ack in (None, {}, {"operation": {}}):
+            with self.subTest(bad_ack=bad_ack):
+                self.clock.sleeps.clear()
+                client, stubber = support.make_stubbed_client("lightsail")
+                body_ran = False
+                put_count = 0
+
+                stubber.add_response(
+                    "get_instance",
+                    {"instance": _instance_with_ports(self.original_ports)},
+                    {"instanceName": INSTANCE_NAME},
+                )
+                # Recovery sees original then delayed updated rules -> restores original.
+                stubber.add_response(
+                    "get_instance",
+                    {"instance": _instance_with_ports(self.original_ports)},
+                    {"instanceName": INSTANCE_NAME},
+                )
+                stubber.add_response(
+                    "get_instance",
+                    {"instance": _instance_with_ports(self.updated_ports)},
+                    {"instanceName": INSTANCE_NAME},
+                )
+                stubber.add_response(
+                    "get_operation",
+                    {"operation": {"id": "op-restore", "status": "Succeeded", "isTerminal": True}},
+                    {"operationId": "op-restore"},
+                )
+                stubber.add_response(
+                    "get_instance",
+                    {"instance": _instance_with_ports(self.original_ports)},
+                    {"instanceName": INSTANCE_NAME},
+                )
+
+                def fake_put(**kwargs: Any) -> Any:
+                    nonlocal put_count
+                    put_count += 1
+                    if put_count == 1:
+                        return bad_ack
+                    self.assertEqual(kwargs["portInfos"], self.original_ports)
+                    return {"operation": {"id": "op-restore", "status": "Started"}}
+
+                with stubber, mock.patch.object(client, "put_instance_public_ports", side_effect=fake_put):
+                    with self.assertRaises(firewall.FirewallOperationError):
+                        with firewall.temporary_ssh_access(
+                            client,
+                            INSTANCE_NAME,
+                            self.original_rules,
+                            RUNNER_IP,
+                            require_existing_ssh=True,
+                            recovery_max_attempts=3,
+                            recovery_poll_interval=1.0,
+                            sleep=self.clock.sleep,
+                        ):
+                            body_ran = True
+
+                self.assertFalse(body_ran)
+                self.assertEqual(put_count, 2)
+                self.assertEqual(self.clock.sleeps, [1.0])
+                stubber.assert_no_pending_responses()
+
+    def test_uncertain_opening_with_unreadable_target_or_changed_identity_fails_without_mutating(self) -> None:
+        # Case 1: Target becomes unreadable during recovery.
+        client1, stubber1 = support.make_stubbed_client("lightsail")
+        put_calls1 = 0
+        stubber1.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(self.original_ports)},
+            {"instanceName": INSTANCE_NAME},
+        )
+        stubber1.add_client_error("get_instance", service_error_code="AccessDeniedException", http_status_code=403)
+
+        def timeout_put1(**_kwargs: Any) -> Any:
+            nonlocal put_calls1
+            put_calls1 += 1
+            raise ReadTimeoutError(endpoint_url="https://lightsail.us-east-1.amazonaws.com")
+
+        with stubber1, mock.patch.object(client1, "put_instance_public_ports", side_effect=timeout_put1):
+            with self.assertRaises(firewall.FirewallRestoreError) as ctx1:
+                with firewall.temporary_ssh_access(
+                    client1,
+                    INSTANCE_NAME,
+                    self.original_rules,
+                    RUNNER_IP,
+                    require_existing_ssh=True,
+                    sleep=self.clock.sleep,
+                ):
+                    self.fail("Body must not start after uncertain opening")
+
+        self.assertEqual(put_calls1, 1)
+        self.assertIsInstance(ctx1.exception.original_error, firewall.FirewallOperationError)
+        self.assertIn("verify ingress", str(ctx1.exception).lower())
+        self.assertNotIn(OPERATOR_IP, str(ctx1.exception))
+        self.assertNotIn(RUNNER_IP, str(ctx1.exception))
+        stubber1.assert_no_pending_responses()
+
+        # Case 2: Replacement host (different ARN) appears during recovery -> never mutate.
+        client2, stubber2 = support.make_stubbed_client("lightsail")
+        put_calls2 = 0
+        stubber2.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(self.original_ports, arn=INSTANCE_ARN)},
+            {"instanceName": INSTANCE_NAME},
+        )
+        stubber2.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(self.updated_ports, arn=REPLACEMENT_ARN)},
+            {"instanceName": INSTANCE_NAME},
+        )
+
+        def timeout_put2(**_kwargs: Any) -> Any:
+            nonlocal put_calls2
+            put_calls2 += 1
+            raise ReadTimeoutError(endpoint_url="https://lightsail.us-east-1.amazonaws.com")
+
+        with stubber2, mock.patch.object(client2, "put_instance_public_ports", side_effect=timeout_put2):
+            with self.assertRaises(firewall.FirewallRestoreError) as ctx2:
+                with firewall.temporary_ssh_access(
+                    client2,
+                    INSTANCE_NAME,
+                    self.original_rules,
+                    RUNNER_IP,
+                    require_existing_ssh=True,
+                    sleep=self.clock.sleep,
+                ):
+                    self.fail("Body must not start after uncertain opening")
+
+        self.assertEqual(put_calls2, 1)
+        self.assertIsInstance(ctx2.exception.original_error, firewall.FirewallOperationError)
+        self.assertIn("verify ingress", str(ctx2.exception).lower())
+        stubber2.assert_no_pending_responses()
+
+    def test_uncertain_opening_with_concurrent_rule_change_or_failed_restoration_fails_with_restore_error(self) -> None:
+        # Case 1: Concurrent rule change by another actor -> never overwrite unexpected rules.
+        client1, stubber1 = support.make_stubbed_client("lightsail")
+        put_calls1 = 0
+        stubber1.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(self.original_ports)},
+            {"instanceName": INSTANCE_NAME},
+        )
+        stubber1.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(self.concurrent_ports)},
+            {"instanceName": INSTANCE_NAME},
+        )
+
+        def timeout_put1(**_kwargs: Any) -> Any:
+            nonlocal put_calls1
+            put_calls1 += 1
+            raise ReadTimeoutError(endpoint_url="https://lightsail.us-east-1.amazonaws.com")
+
+        with stubber1, mock.patch.object(client1, "put_instance_public_ports", side_effect=timeout_put1):
+            with self.assertRaises(firewall.FirewallRestoreError) as ctx1:
+                with firewall.temporary_ssh_access(
+                    client1,
+                    INSTANCE_NAME,
+                    self.original_rules,
+                    RUNNER_IP,
+                    require_existing_ssh=True,
+                    sleep=self.clock.sleep,
+                ):
+                    self.fail("Body must not start after uncertain opening")
+
+        self.assertEqual(put_calls1, 1)
+        self.assertIsInstance(ctx1.exception.original_error, firewall.FirewallOperationError)
+        self.assertIn("verify ingress", str(ctx1.exception).lower())
+        self.assertNotIn(SECOND_OPERATOR_IP, str(ctx1.exception))
+        stubber1.assert_no_pending_responses()
+
+        # Case 2: Temporary rules appear after timeout, then restoration write fails.
+        client2, stubber2 = support.make_stubbed_client("lightsail")
+        put_calls2 = 0
+        stubber2.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(self.original_ports)},
+            {"instanceName": INSTANCE_NAME},
+        )
+        stubber2.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(self.updated_ports)},
+            {"instanceName": INSTANCE_NAME},
+        )
+
+        def failing_puts(**_kwargs: Any) -> Any:
+            nonlocal put_calls2
+            put_calls2 += 1
+            raise ReadTimeoutError(endpoint_url="https://lightsail.us-east-1.amazonaws.com")
+
+        with stubber2, mock.patch.object(client2, "put_instance_public_ports", side_effect=failing_puts):
+            with self.assertRaises(firewall.FirewallRestoreError) as ctx2:
+                with firewall.temporary_ssh_access(
+                    client2,
+                    INSTANCE_NAME,
+                    self.original_rules,
+                    RUNNER_IP,
+                    require_existing_ssh=True,
+                    sleep=self.clock.sleep,
+                ):
+                    self.fail("Body must not start after uncertain opening")
+
+        self.assertEqual(put_calls2, 2)
+        self.assertIsInstance(ctx2.exception.original_error, firewall.FirewallOperationError)
+        self.assertIn("verify ingress", str(ctx2.exception).lower())
+        stubber2.assert_no_pending_responses()
+
+    def test_exit_revalidation_skips_redundant_write_and_refuses_drift_or_replacement(self) -> None:
+        # Subcase A: Already restored before normal exit and before exceptional exit -> skip redundant write.
+        for body_fails in (False, True):
+            with self.subTest(case="already_restored", body_fails=body_fails):
+                client, stubber = support.make_stubbed_client("lightsail")
+                stubber.add_response(
+                    "get_instance",
+                    {"instance": _instance_with_ports(self.original_ports)},
+                    {"instanceName": INSTANCE_NAME},
+                )
+                stubber.add_response(
+                    "put_instance_public_ports",
+                    {"operation": {"id": "op-open", "status": "Started"}},
+                    {"instanceName": INSTANCE_NAME, "portInfos": self.updated_ports},
+                )
+                stubber.add_response(
+                    "get_operation",
+                    {"operation": {"id": "op-open", "status": "Succeeded", "isTerminal": True}},
+                    {"operationId": "op-open"},
+                )
+                stubber.add_response(
+                    "get_instance",
+                    {"instance": _instance_with_ports(self.updated_ports)},
+                    {"instanceName": INSTANCE_NAME},
+                )
+                # Pre-restore read shows original rules already restored -> no second put_instance_public_ports.
+                stubber.add_response(
+                    "get_instance",
+                    {"instance": _instance_with_ports(self.original_ports)},
+                    {"instanceName": INSTANCE_NAME},
+                )
+
+                with stubber:
+                    if body_fails:
+                        with self.assertRaisesRegex(RuntimeError, "deploy boom"):
+                            with firewall.temporary_ssh_access(
+                                client,
+                                INSTANCE_NAME,
+                                self.original_rules,
+                                RUNNER_IP,
+                                require_existing_ssh=True,
+                                sleep=self.clock.sleep,
+                            ):
+                                raise RuntimeError("deploy boom")
+                    else:
+                        with firewall.temporary_ssh_access(
+                            client,
+                            INSTANCE_NAME,
+                            self.original_rules,
+                            RUNNER_IP,
+                            require_existing_ssh=True,
+                            sleep=self.clock.sleep,
+                        ):
+                            pass
+                stubber.assert_no_pending_responses()
+
+        # Subcase B: Concurrent rule drift before normal exit -> refuse overwrite, raise FirewallRestoreError.
+        client_drift, stubber_drift = support.make_stubbed_client("lightsail")
+        stubber_drift.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(self.original_ports)},
+            {"instanceName": INSTANCE_NAME},
+        )
+        stubber_drift.add_response(
+            "put_instance_public_ports",
+            {"operation": {"id": "op-open", "status": "Started"}},
+            {"instanceName": INSTANCE_NAME, "portInfos": self.updated_ports},
+        )
+        stubber_drift.add_response(
+            "get_operation",
+            {"operation": {"id": "op-open", "status": "Succeeded", "isTerminal": True}},
+            {"operationId": "op-open"},
+        )
+        stubber_drift.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(self.updated_ports)},
+            {"instanceName": INSTANCE_NAME},
+        )
+        stubber_drift.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(self.concurrent_ports)},
+            {"instanceName": INSTANCE_NAME},
+        )
+
+        with stubber_drift:
+            with self.assertRaises(firewall.FirewallRestoreError) as ctx_drift:
+                with firewall.temporary_ssh_access(
+                    client_drift,
+                    INSTANCE_NAME,
+                    self.original_rules,
+                    RUNNER_IP,
+                    require_existing_ssh=True,
+                    sleep=self.clock.sleep,
+                ):
+                    pass
+        self.assertIsNone(ctx_drift.exception.original_error)
+        self.assertIn("verify ingress", str(ctx_drift.exception).lower())
+        stubber_drift.assert_no_pending_responses()
+
+        # Subcase C: Replacement host before exceptional exit -> refuse mutation, retain body error.
+        client_repl, stubber_repl = support.make_stubbed_client("lightsail")
+        stubber_repl.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(self.original_ports, arn=INSTANCE_ARN)},
+            {"instanceName": INSTANCE_NAME},
+        )
+        stubber_repl.add_response(
+            "put_instance_public_ports",
+            {"operation": {"id": "op-open", "status": "Started"}},
+            {"instanceName": INSTANCE_NAME, "portInfos": self.updated_ports},
+        )
+        stubber_repl.add_response(
+            "get_operation",
+            {"operation": {"id": "op-open", "status": "Succeeded", "isTerminal": True}},
+            {"operationId": "op-open"},
+        )
+        stubber_repl.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(self.updated_ports, arn=INSTANCE_ARN)},
+            {"instanceName": INSTANCE_NAME},
+        )
+        stubber_repl.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(self.updated_ports, arn=REPLACEMENT_ARN)},
+            {"instanceName": INSTANCE_NAME},
+        )
+
+        body_err = RuntimeError("body failed")
+        with stubber_repl:
+            with self.assertRaises(firewall.FirewallRestoreError) as ctx_repl:
+                with firewall.temporary_ssh_access(
+                    client_repl,
+                    INSTANCE_NAME,
+                    self.original_rules,
+                    RUNNER_IP,
+                    require_existing_ssh=True,
+                    sleep=self.clock.sleep,
+                ):
+                    raise body_err
+        self.assertIs(ctx_repl.exception.original_error, body_err)
+        self.assertIn("verify ingress", str(ctx_repl.exception).lower())
+        stubber_repl.assert_no_pending_responses()
+
+        # Subcase D: Pre-mutation live rules mismatch caller rules -> fails before sending any write.
+        client_stale, stubber_stale = support.make_stubbed_client("lightsail")
+        stubber_stale.add_response(
+            "get_instance",
+            {"instance": _instance_with_ports(self.concurrent_ports)},
+            {"instanceName": INSTANCE_NAME},
+        )
+        with stubber_stale:
+            with self.assertRaises(firewall.FirewallOperationError):
+                with firewall.temporary_ssh_access(
+                    client_stale,
+                    INSTANCE_NAME,
+                    self.original_rules,
+                    RUNNER_IP,
+                    require_existing_ssh=True,
+                    sleep=self.clock.sleep,
+                ):
+                    self.fail("Body must not run when pre-mutation rules do not match")
+        stubber_stale.assert_no_pending_responses()
 
 
 if __name__ == "__main__":

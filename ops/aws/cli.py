@@ -285,4 +285,6 @@ def main(
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from ops.aws.cli import main as canonical_main
+
+    raise SystemExit(canonical_main())

@@ -356,6 +356,151 @@ def replace_ssh_access(
     return confirmed, True
 
 
+@dataclass(frozen=True)
+class _TargetIdentity:
+    name: str
+    arn: str
+    public_ip: str | None
+    tags: tuple[tuple[str, str], ...]
+
+
+def _capture_target_identity(instance: Mapping[str, Any], expected_name: str) -> _TargetIdentity:
+    name = instance.get("name")
+    arn = instance.get("arn")
+    if name != expected_name or not isinstance(arn, str) or not arn:
+        raise FirewallOperationError(f"Lightsail instance {expected_name} returned invalid identity metadata.")
+    public_ip = instance.get("publicIpAddress")
+    if public_ip is not None and not isinstance(public_ip, str):
+        raise FirewallOperationError(f"Lightsail instance {expected_name} returned an invalid publicIpAddress.")
+    try:
+        _, tags = lightsail.parse_unique_tags(instance.get("tags"))
+    except lightsail.LightsailError as exc:
+        raise FirewallOperationError(f"Lightsail instance {expected_name} returned invalid tags.") from exc
+    return _TargetIdentity(name=expected_name, arn=arn, public_ip=public_ip or None, tags=tags)
+
+
+def _read_verified_target(
+    client: Any,
+    instance_name: str,
+    *,
+    expected_identity: _TargetIdentity | None = None,
+    confirm_instance: Callable[[Mapping[str, Any]], None] | None = None,
+) -> tuple[_TargetIdentity, tuple[FirewallRule, ...]]:
+    try:
+        lookup = lightsail.get_instance(client, instance_name)
+    except lightsail.LightsailError as exc:
+        raise FirewallOperationError(f"Could not read Lightsail instance {instance_name}.") from exc
+
+    if lookup.status != lightsail.InstanceLookupStatus.FOUND or lookup.instance is None:
+        raise FirewallOperationError(f"Instance {instance_name} was not found.")
+
+    if confirm_instance is not None:
+        confirm_instance(lookup.instance)
+
+    identity = _capture_target_identity(lookup.instance, instance_name)
+    if expected_identity is not None and identity != expected_identity:
+        raise FirewallOperationError(
+            f"Lightsail target identity changed for {instance_name}; refusing to mutate a replacement host."
+        )
+    return identity, normalize_firewall_rules(lookup.instance)
+
+
+def _make_target_verifier(
+    instance_name: str,
+    expected_identity: _TargetIdentity,
+    confirm_instance: Callable[[Mapping[str, Any]], None] | None,
+) -> Callable[[Mapping[str, Any]], None]:
+    def verify_target(instance: Mapping[str, Any]) -> None:
+        if confirm_instance is not None:
+            confirm_instance(instance)
+        if _capture_target_identity(instance, instance_name) != expected_identity:
+            raise FirewallOperationError(
+                f"Lightsail target identity changed for {instance_name}; refusing to mutate a replacement host."
+            )
+
+    return verify_target
+
+
+def _restore_or_recover_temporary_ssh(
+    client: Any,
+    instance_name: str,
+    *,
+    expected_identity: _TargetIdentity,
+    original: tuple[FirewallRule, ...],
+    updated: tuple[FirewallRule, ...],
+    open_confirmed: bool,
+    active_error: BaseException | None,
+    operation_max_attempts: int,
+    operation_poll_interval: float,
+    verify_max_attempts: int,
+    verify_poll_interval: float,
+    recovery_max_attempts: int,
+    recovery_poll_interval: float,
+    sleep: Callable[[float], None],
+    confirm_instance: Callable[[Mapping[str, Any]], None] | None,
+) -> None:
+    verify_target = _make_target_verifier(instance_name, expected_identity, confirm_instance)
+
+    def restore_original() -> None:
+        apply_firewall_rules(
+            client,
+            instance_name,
+            original,
+            operation_max_attempts=operation_max_attempts,
+            operation_poll_interval=operation_poll_interval,
+            verify_max_attempts=verify_max_attempts,
+            verify_poll_interval=verify_poll_interval,
+            sleep=sleep,
+            confirm_instance=verify_target,
+        )
+
+    try:
+        if open_confirmed:
+            _, effective = _read_verified_target(
+                client,
+                instance_name,
+                expected_identity=expected_identity,
+                confirm_instance=confirm_instance,
+            )
+            if effective == original:
+                return
+            if effective == updated:
+                restore_original()
+                return
+            raise FirewallRestoreError(
+                f"Unexpected concurrent firewall rule changes on {instance_name}; "
+                "refusing to overwrite rules. Operator must verify ingress.",
+                original_error=active_error,
+            )
+
+        for attempt in range(recovery_max_attempts):
+            _, effective = _read_verified_target(
+                client,
+                instance_name,
+                expected_identity=expected_identity,
+                confirm_instance=confirm_instance,
+            )
+            if effective == updated:
+                restore_original()
+                return
+            if effective == original:
+                if attempt + 1 < recovery_max_attempts:
+                    sleep(recovery_poll_interval)
+                continue
+            raise FirewallRestoreError(
+                f"Unexpected concurrent firewall rule changes on {instance_name}; "
+                "refusing to overwrite rules. Operator must verify ingress.",
+                original_error=active_error,
+            )
+    except FirewallRestoreError:
+        raise
+    except Exception as restore_exc:
+        raise FirewallRestoreError(
+            f"Failed to restore Lightsail firewall rules on {instance_name}; operator must verify ingress.",
+            original_error=active_error,
+        ) from restore_exc
+
+
 @contextmanager
 def temporary_ssh_access(
     client: Any,
@@ -369,10 +514,15 @@ def temporary_ssh_access(
     operation_poll_interval: float = 3.0,
     verify_max_attempts: int = 20,
     verify_poll_interval: float = 3.0,
+    recovery_max_attempts: int = 3,
+    recovery_poll_interval: float | None = None,
     sleep: Callable[[float], None] = time.sleep,
     confirm_instance: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> Iterator[tuple[FirewallRule, ...]]:
     """Temporarily add runner /32 ingress and always restore original rules on exit."""
+    if recovery_max_attempts < 2:
+        raise ValueError("recovery_max_attempts must be at least 2.")
+
     original = tuple(sorted(current_rules, key=lambda rule: (rule.from_port, rule.to_port, rule.protocol)))
     updated = plan_add_temporary_ssh_access(
         original,
@@ -380,46 +530,63 @@ def temporary_ssh_access(
         require_existing_ssh=require_existing_ssh,
         strict_web_rules=strict_web_rules,
     )
+    if updated == original:
+        yield original
+        return
 
-    firewall_changed = False
+    expected_identity, live_rules = _read_verified_target(
+        client,
+        instance_name,
+        confirm_instance=confirm_instance,
+    )
+    if live_rules != original:
+        raise FirewallOperationError(
+            f"Firewall rules on {instance_name} changed before temporary SSH access update."
+        )
+
+    verify_target = _make_target_verifier(instance_name, expected_identity, confirm_instance)
+
+    change_attempted = False
+    open_confirmed = False
     active_error: BaseException | None = None
     try:
-        if updated != original:
-            response = _put_public_ports(client, instance_name, updated)
-            firewall_changed = True
-            active_rules = _wait_and_confirm_rules(
-                client,
-                instance_name,
-                response,
-                updated,
-                operation_max_attempts=operation_max_attempts,
-                operation_poll_interval=operation_poll_interval,
-                verify_max_attempts=verify_max_attempts,
-                verify_poll_interval=verify_poll_interval,
-                sleep=sleep,
-                confirm_instance=confirm_instance,
-            )
-        else:
-            active_rules = original
+        change_attempted = True
+        response = _put_public_ports(client, instance_name, updated)
+        active_rules = _wait_and_confirm_rules(
+            client,
+            instance_name,
+            response,
+            updated,
+            operation_max_attempts=operation_max_attempts,
+            operation_poll_interval=operation_poll_interval,
+            verify_max_attempts=verify_max_attempts,
+            verify_poll_interval=verify_poll_interval,
+            sleep=sleep,
+            confirm_instance=verify_target,
+        )
+        open_confirmed = True
         yield active_rules
     except BaseException as exc:
         active_error = exc
         raise
     finally:
-        if firewall_changed:
-            try:
-                apply_firewall_rules(
-                    client,
-                    instance_name,
-                    original,
-                    operation_max_attempts=operation_max_attempts,
-                    operation_poll_interval=operation_poll_interval,
-                    verify_max_attempts=verify_max_attempts,
-                    verify_poll_interval=verify_poll_interval,
-                    sleep=sleep,
-                )
-            except Exception as restore_exc:
-                raise FirewallRestoreError(
-                    f"Failed to restore Lightsail firewall rules on {instance_name}.",
-                    original_error=active_error,
-                ) from restore_exc
+        if change_attempted:
+            _restore_or_recover_temporary_ssh(
+                client,
+                instance_name,
+                expected_identity=expected_identity,
+                original=original,
+                updated=updated,
+                open_confirmed=open_confirmed,
+                active_error=active_error,
+                operation_max_attempts=operation_max_attempts,
+                operation_poll_interval=operation_poll_interval,
+                verify_max_attempts=verify_max_attempts,
+                verify_poll_interval=verify_poll_interval,
+                recovery_max_attempts=recovery_max_attempts,
+                recovery_poll_interval=(
+                    verify_poll_interval if recovery_poll_interval is None else recovery_poll_interval
+                ),
+                sleep=sleep,
+                confirm_instance=confirm_instance,
+            )
