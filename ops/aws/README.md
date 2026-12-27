@@ -15,6 +15,8 @@ unit files, 1 `Caddyfile`, and 6 operational/historical runbooks.
 - [4. Known Baseline Differences (Current Behavior vs Later Corrections)](#4-known-baseline-differences-current-behavior-vs-later-corrections)
 - [5. Compatibility Check Assignment (Specs 02-10)](#5-compatibility-check-assignment-specs-02-10)
 - [6. Local Python CLI and Offline Tests](#6-local-python-cli-and-offline-tests)
+- [7. Installing and Verifying Host Services](#7-installing-and-verifying-host-services)
+- [8. Infrequent Host Tools](#8-infrequent-host-tools)
 
 ---
 
@@ -422,3 +424,114 @@ restore checks exercise early refusals and inspect the PostgreSQL command and SQ
 still requires an isolated rehearsal.
 
 [cloudwatch-ok-actions]: https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-cloudwatch-alarm.html#cfn-cloudwatch-alarms-okactions
+
+---
+
+## 8. Infrequent Host Tools
+
+This review covers the tracked source after the release and host-service refactors. The trial results in
+[capacity.md](capacity.md) and the migration records remain the evidence for the original runs.
+
+### Production preparation
+
+[prepare-production.sh](prepare-production.sh) was the operator's build-once tool for the pre-cutover production
+host. Its target checks require a running, production-tagged Ubuntu 24.04 `micro_3_0` host in `us-east-1`.
+The script has no fresh-host guard. An existing production host can pass those checks and then receive a
+maintenance response, new runtime and credential files, an older release, service restarts, and a changed
+backup timer. Preserve the command as a bootstrap reference. Keep it off an existing production host.
+
+| Stage | Source behavior and classification | Safe validation and missing evidence |
+| --- | --- | --- |
+| Stack, target and access preflight | Repeatable reads. `production-host.yml` supplies `InstanceName`, `InstanceArn`, `StaticIpName`, `StaticIpAddress` and `ApiHostname`. `backup-storage.yml` supplies `ProductionBackupBucketName` and `monitoring.yml` supplies `LogGroup`. The script checks the static IP attachment, tags, IPv4 firewall and Route 53 A record, then simulates selected staging-role permissions. `ses.yml` is supporting infrastructure. SMTP settings are supplied separately. | Use fake stack outputs, host and DNS responses and denied IAM simulations. Exercise missing and contradictory outputs. A failed IAM role lookup skips simulation, so the summary alone cannot establish isolation. |
+| Release selection and SSH | Repeatable reads followed by a short-lived Lightsail SSH session with a local Ed25519 pin. The four positional inputs bind a successful `master` staging attempt, retained connection artifact, release artifact ID, commit and digest. The caller supplies the local test result by choosing the inputs. The runner needs authenticated AWS and GitHub CLIs, jq, SSH tools, curl, dig and Python. | Use fake GitHub responses, ZIP fixtures and fake SSH to check pre-transfer refusal and cleanup. Spec 07 already tests `release/select.py`, `lib/artifacts.py` and the shared deployment path. The artifact reader checks the exact release name, rejects duplicate ZIP entries and bounds the connection file. `lib/ssh.py` supplies tested pin parsing, access-detail validation and private temporary files. The shell command still uses its own readers and SSH. |
+| Initial host build and delivery | Build-once. Three regular, non-symlink mode-`0600` inputs supply Rails/SES secrets and monitoring and backup credentials. The script assembles runtime settings in a private local directory and transfers them over pinned SSH into a root-owned `/run/groceries-prepare.*` directory. The manifest includes the release triple, runtime and release identity, both credential files, backup environment and maintenance Caddyfile. It also includes `bootstrap-host.sh`, `install-release.sh`, `groceries.service`, `install-monitoring.sh`, `health-check.sh`, `backup-db.sh`, both backup units and both Python companions in section 7. | Use fake SSH and synthetic files to check the manifest, destination modes and cleanup after partial transfer. On a separately authorized disposable rebuild, verify Ubuntu amd64, root-owned runtime files, file hashes and modes and the package and service setup. Spec 08 covers the paired host files offline. Complete rebuild and interrupted-install recovery remain unverified after the refactor. |
+| Database and release | Initial setup uses PostgreSQL 17 on loopback, a restricted local `groceries` role and a socket URL. It creates an empty `groceries` database from `template0` if absent and leaves a compatible existing database in place. It then installs and starts Puma. Restoring data is a separate recovery-only operation. Subsequent release updates use the approved deployment workflow and its activation and rollback path from spec 07. | On an isolated rehearsal target, prove the empty database and role guards, restore a verified archive, compare the recorded integrity checks and exercise activation and rollback. The historical S3 restore passed 17 of 17 comparisons. Spec 08's restore tests cover refusals and inspect guards. A current end-to-end replacement-host rebuild and restore remains unverified. |
+| Routing and service checks | Build-once installation starts Caddy with an embedded maintenance `503`, then checks trusted public TLS, HTTP redirect, CORS and preflight, local Puma `401`, private Puma/PostgreSQL listeners and SES STARTTLS. Completed cutover moved the stable API to the local Puma upstream, where Rails supplies CORS. The checked-in production block in `Caddyfile` still targets the retired Heroku API. | Validate serving and maintenance profiles using Caddy and exercise them on an isolated hostname. Check both approved origins, untrusted-origin rejection, auth status, redirect and port isolation. Verify a fresh heartbeat using a timestamp as the script accepts any matching event in its ten-event window. STARTTLS alone establishes transport, so verify SES delivery separately in an approved exercise. |
+| Monitoring and first backup | Build-once installation replaces sender credentials and installs and starts monitoring and heartbeat units. Spec 08 tests the extracted sender and backup storage and their installation manifest. The script installs the backup units and runs `backup-db check`. It starts the timer when a verified quarterly copy is present and stages the timer on the missing-quarterly branch. The first verified post-cutover quarterly copy and active timer are recorded in retirement evidence. | For repeatable maintenance, use section 7 for matched host-file updates and backup and heartbeat checks. Verify timer branches with fake responses and prove fresh delivery and a backup read-back in a separately authorized isolated exercise. Missing quarterly evidence on an existing host requires investigation because the bootstrap branch can disable its timer. |
+
+An authorized replacement-host recovery still needs a durable copy of the approved release and provenance if the
+staging artifacts expire, a validated local-Puma Caddy profile, fresh pinned access, and an isolated restore of a
+verified backup before traffic moves. The checkout documents the individual pieces. It contains no rehearsed
+post-retirement procedure that brings a replacement host up with restored data, validates the full service and
+proves a traffic rollback. The original Heroku proxy and reverse-transfer steps depend on retired infrastructure.
+
+See the [production host template](production-host.yml), [cutover](cutover.md), [legacy routing](legacy-routing.md),
+[restore rehearsal](restore-rehearsal.md) and [retirement evidence](retirement.md).
+
+### Capacity measurement
+
+[measure-host.sh](measure-host.sh) is an operator tool for a retained, disposable staging run. The command checks
+the exact running Lightsail name and tags, unexpired ownership, absence of a static IP and extra disks, private
+PostgreSQL, staging DNS, the successful workflow attempt and matching connection metadata. It uses the artifact's
+Ed25519 pin with a short-lived Lightsail SSH key and certificate. The operator needs AWS and GitHub CLI access,
+authorized SSH with sudo, jq, dig, curl, Python and OpenSSL for workload credentials. The host needs Linux
+`/proc`, systemd, PostgreSQL 17 and the staged service. Use an isolated synthetic database, staging mail and
+staging-only backup and monitoring configuration.
+
+| Mode | Caller and effect |
+| --- | --- |
+| `idle` | The first phase of the recorded `all` run. It uploads and runs the sampler, waits 15 seconds by default, then takes ten unauthenticated HTTPS latency samples. It reports memory, swap, OOM and HTTP 5xx counts, load, process RSS and disk and database size. |
+| `workload` | Used by `all` and the recorded confirmation pass. A Rails runner seeds synthetic owner/partner accounts and baseline lists in the run database. The Python client signs in and exercises list CRUD and sharing, with six pairs and four rounds by default. When `FEATURES_DIR` is set, it also launches the local browser examples alongside the API workload. The report records the feature revision, status and summary. Evaluate the reported RSpec status, API errors and transport failures in addition to the command exit status. |
+| `maintenance` | Used by `all`. It seeds synthetic rows toward a 20 MiB database, starts the installed heartbeat and sender or runs a local heartbeat, and runs `backup-db manual` if installed and configured. That path writes a staging S3 archive and manifest that survive script cleanup. The fallback takes and removes a local dump. The release stage downloads a ZIP, checks the tarball digest on the host, times extraction and calls `install-release.sh`. It then restarts Puma and probes HTTPS. The local upgrade trial dumps and restores to a run-specific scratch DB, analyzes it, checks counts and the view and reads Rails migration status. The trial measures restore and status costs on PostgreSQL 17 without applying migrations. |
+| `all` | The full sizing trial recorded in capacity.md. It runs the three phases in order and aggregates minimum available memory, longest swap interval count, OOM and 5xx totals. Check the phase results as well. Missing journal measurements use a sentinel and HTTP counts can cover the same failures in the client and journal. The sampler's swap counters count polling intervals. |
+
+The default feature paths still resolve in the sibling `groceries_features` checkout. Lines 37, 94 and 113 of
+`spec/features/lists/lists_spec.rb` cover list creation and sharing with new and previously shared users.
+`spec/spec_helper.rb` uses `spec/support/aws_staging.rb` under `ENV=staging`. The helper independently verifies
+the target, handles operator SSH authorization and opens a pinned tunnel. A browser, compatible driver and feature
+bundle are required. Treat `FEATURES_CMD` as trusted local shell input and keep credentials out of it and the
+result JSON. Recheck line selectors and browser compatibility before comparing trials.
+
+The sizing command uses `ops/aws/install-release.sh` with its `groceries.service` sibling and
+`ops/aws/health-check.sh` for the monitoring fallback. Those paths still exist. It has its own sampling and load
+logic, SSH/SCP and artifact readers. The maintenance ZIP is extracted locally with `extractall` before the host
+checks the tarball digest. The shared artifact reader verifies the run and artifact metadata and rejects unexpected
+ZIP entries before extraction. The shared SSH library verifies identity and protects temporary key files and
+remote paths. Keep the sizing measurements and synthetic data separate from the recurring release deployment path.
+
+Normal phase completion removes `@sizing.invalid` users and related data. The upgrade trial attempts to drop its
+scratch DB on exit. The outer trap removes local and remote scratch directories on a best-effort basis.
+An interruption can leave a sampler, synthetic rows or an upgrade DB. It can also leave uploaded backups,
+monitoring events and release or service changes. Keep the target disposable. After failed or successful trials,
+use the normal staging stop path for the exact run and verify host and DNS removal. Account separately for any
+staging S3 copies, monitoring stack and temporary credentials, following the recorded sizing teardown.
+
+The `nano_3_0` trial stalled in provisioning before HTTPS or load. The `micro_3_0` run and confirmation
+established the recorded selection, with a low of 113.2 MiB available, zero sustained swap, OOM kills and 5xx,
+and three passing feature examples on each workload pass. Rerun sizing for a proposed bundle change or a material
+shift in Puma concurrency, database footprint, runtime/host services or expected workload that could consume that
+margin. Use a separately authorized fresh staging trial with the same release, synthetic data and phase settings
+across candidates. Compare the criteria and phase evidence in [capacity.md](capacity.md).
+
+### Disposition and follow-up scope
+
+Neither shell command has a workflow caller in the tracked service tree. Preserve both entry points until their
+proposed replacements have passed the corresponding verification.
+
+- **`prepare-production.sh` — propose extraction.** The one-time migration caller is historical. A replacement
+  host still needs fresh-host provisioning, but ordinary deployment and host-service updates already have tested
+  paths. A follow-up would change `ops/aws/prepare-production.sh` and `ops/aws/README.md`, reuse the checked-in
+  `ops/aws/release/select.py`, `ops/aws/lib/artifacts.py` and `ops/aws/lib/ssh.py` contracts, and extend
+  `ops/aws/tests/test_host_install.py` for the replacement manifest. The operator is the caller. Historical
+  references in `ops/aws/{cutover,legacy-routing,capacity}.md` and `ops/aws/{production-host,backup-storage}.yml`
+  should stay traceable. Preserve the four inputs, protected files, pinning, verified provenance and paired
+  payloads until an approved interface replaces them. Require a fail-closed fresh-host guard, offline failure
+  fixtures, and a separately authorized isolated rebuild with verified restore, routing and rollback before
+  relying on the replacement for recovery.
+- **`measure-host.sh` — propose extraction.** The trial harness still supports repeatable bundle comparisons.
+  The sampler, probes and synthetic workload merit independent tests because the recurring automation cannot
+  reproduce the measurements. A follow-up would change `ops/aws/measure-host.sh` and `ops/aws/README.md`, add
+  `ops/aws/sizing/{sampler,workload}.py` and `ops/aws/tests/test_sizing.py`, and use the existing artifact and SSH
+  libraries. Preserve the operator's four modes, run-ID and connection requirements, JSON and measurement
+  semantics and optional feature command. The historical invocation remains in `ops/aws/capacity.md`.
+  Keep the feature checkout read-only. Use fixture-based sampler and HTTP checks, fake SSH and artifact
+  failures, and interruption and cleanup tests. Verify comparable observations and cleanup in an authorized
+  disposable trial before retiring the embedded code.
+
+These counts describe the two maintenance scripts separately from recurring automation. Embedded body counts
+exclude heredoc delimiters. The production Bash count includes its nested SQL and Python.
+
+| Script | Shell file lines including embedded bodies | Remaining embedded bodies |
+| --- | ---: | --- |
+| `prepare-production.sh` | 785 | Six Python blocks (149 lines total) for file modes, runtime assembly, two ZIP readers and local/public port checks. One host Bash block (180 lines, including 18 SQL lines and 21 Python lines). Maintenance Caddy profile (24 lines). |
+| `measure-host.sh` | 928 | Four Python blocks (337 lines total) for sampling, latency probes, API workload and release ZIP extraction. Ruby seed program (20 lines), two SQL blocks (61 lines total), two host Bash blocks (44 lines total). |
