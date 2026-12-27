@@ -290,7 +290,7 @@ Every workflow, artifact contract, host service, and external consumer has a com
 | `.github/workflows/expire-staging.yml` & `staging-host.sh` / `staging-dns.sh` / `manage-staging.sh` / `expire-staging.sh` launchers | 05, 10 | `ops/aws/tests/test_expire.py`, `test_manage.py`, `test_lifecycle.py`, `test_workflow_contracts.py`, `bash -n` |
 | `.github/workflows/deploy-aws-release.yml` & post-teardown promotion + rollback | 07, 10 | `ops/aws/tests/test_artifacts.py`, `test_deploy.py`, `test_deploy_workflow.py`, `test_lifecycle.py`, `test_workflow_contracts.py`; live `disposable-rehearsal` forced-failure rollback + success (10) |
 | `.github/workflows/verify-staging-access.yml` & `.github/workflows/ci.yml` (preserved unchanged) | 02, 10 | `actionlint` in `test-aws-automation.yml` (02); `test_workflow_contracts.py` (10); existing Ruby CI (`bundle exec rubocop && bundle exec rspec`) |
-| `backup-db.sh`, `install-monitoring.sh`, `restore-db.sh`, host install manifest | 08 | `ops/aws/tests/test_backup.py`, `test_monitoring.py`, `test_restore_guards.py`, `test_host_install.py` (SQL restore remains isolated rehearsal per `restore-rehearsal.md`) |
+| `backup-db.sh`, `install-monitoring.sh`, `restore-db.sh`, host install manifest | 08 | `ops/aws/tests/test_backup.py`, `test_monitoring.py`, `test_monitoring_template.py`, `test_restore_guards.py`, `test_host_install.py` (SQL restore remains isolated rehearsal per `restore-rehearsal.md`) |
 | `prepare-production.sh`, `measure-host.sh`, `Caddyfile`, migration runbooks | 09, 10 | Read-only disposition review in `ops/aws/README.md` (09); linked from final operating runbook (10) |
 
 ---
@@ -346,3 +346,79 @@ Offline tests disable EC2 metadata, isolate AWS config/credentials files to empt
 network and subprocess calls, and use synthetic credentials with `botocore.stub.Stubber`. The `actionlint` command
 above matches `.github/workflows/test-aws-automation.yml` (all seven AWS workflows, keeping `.github/workflows/ci.yml`
 independent).
+
+---
+
+## 7. Installing and Verifying Host Services
+
+The [baseline inventory](#1-callers-execution-environments-and-payloads) describes the original embedded programs. Use the following
+file set for the extracted host tools. A Rails service release alone does not update tools on an existing host.
+
+| Source under `ops/aws/` | Sibling in the remote staging directory | Installed path under `/usr/local/libexec/groceries/` | Mode |
+| --- | --- | --- | --- |
+| `backup-db.sh` | `backup-db.sh` | `backup-db` | `0755` |
+| `backup/storage.py` | `backup-storage.py` | `backup-storage.py` | `0644` |
+| `install-monitoring.sh` | `install-monitoring.sh` | Installer runs from the staged directory | — |
+| `monitoring/send_monitoring.py` | `send-monitoring.py` | `send-monitoring.py` | `0644` |
+| `health-check.sh` | `health-check.sh` | `health-check` | `0755` |
+
+Deliver the files from one reviewed commit over pinned SSH to a private staging directory. The backup wrapper
+and monitoring installer also resolve their Python companions from the checked-out tree. When a backup or restore
+rehearsal procedure calls for installing the backup wrapper by itself, use the matched backup pair. Keep
+`restore-db.sh` available as a standalone command.
+
+On an authorized host, install `python3-boto3` before using either Python program. The monitoring installer
+handles that dependency, installs the sender and health check as root, and configures the monitoring and heartbeat
+units. The backup installation places the root-owned storage program before the root-owned wrapper. Keep
+the existing backup service, timer, environment and credential configuration. Run the wrapper's `check` command
+before enabling the timer. For a new empty bucket, the production preparation script leaves the timer staged until
+the first verified quarterly backup. Use the existing-host installation procedure for an existing production host.
+`prepare-production.sh` is for pre-cutover preparation and installs a maintenance configuration.
+
+Compare the installed file hashes with the source files at the reviewed commit and check root ownership and modes
+with `stat`. Check effective service commands with `systemctl cat` for `groceries-backup.service`,
+`groceries-monitoring.service` and `groceries-heartbeat.service`. Check that the most recent backup passes
+`/usr/local/libexec/groceries/backup-db check` and that a fresh heartbeat reaches the assigned log group. Retain
+the previous complete host-tool set before installing. To roll back, restore that set, including any affected unit
+definitions, and repeat the file, service, heartbeat and backup check. Preserve the cursor, credentials and stored
+backups during rollback.
+
+### Monitoring Stack and Recovery Emails
+
+Roll out `monitoring.yml` and the sender independently. Verify the deployed stack's alarm actions in CloudWatch
+and compare the installed sender hash against its reviewed source. When enabled, the CloudWatch alarms each send
+ALARM and OK transitions to the existing operator topic. Lightsail sends its existing platform notifications
+through the confirmed regional contact. The stack controls when notifications are enabled, and the sender
+controls how journal entries are classified.
+
+Use CloudWatch Logs Insights on the host's monitoring log group to count events without retrieving raw messages.
+
+```text
+filter event in ["routing_error", "rails_exception", "server_error"]
+| stats count(*) as events by event, exception_class
+| sort events desc
+```
+
+Use a separately authorized disposable staging run to check recovery delivery.
+
+1. Keep notifications disabled during setup. Confirm the existing SNS subscription in the operator inbox, allow
+   the enabled alarm resources to complete their first evaluation, and wait for stable OK states.
+2. Enable notifications. Replay four distinct synthetic requests that log
+   `ActionController::RoutingError (No route matches [POST] "/")` in under a second. Confirm four routing events
+   and verify the application alarm stays OK.
+3. Trigger the same application alarm with at least three controlled Rails exceptions or three HTTP 5xx responses
+   within a single five-minute period. Wait for ALARM, stop generating synthetic errors, and let the alarm
+   recover naturally.
+4. Compare the ALARM and OK transition timestamps and SNS actions in the same alarm's history with both emails
+   received in the confirmed inbox. Disable notifications and confirm the change before teardown.
+
+An OK transition means the alarm condition cleared. Missing samples can clear the application, mail, SES and
+backup error alarms. After a backup alarm clears, check the latest verified backup independently. An OK action can
+also run on INSUFFICIENT_DATA to OK during initial evaluation. Wait for initial OK states before enabling
+notifications on a new stack. [CloudWatch alarm actions][cloudwatch-ok-actions]
+
+Live recovery email delivery remains unverified until both inbox messages have been checked. The offline
+restore checks exercise early refusals and inspect the PostgreSQL command and SQL guards. Successful SQL restore
+still requires an isolated rehearsal.
+
+[cloudwatch-ok-actions]: https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-cloudwatch-alarm.html#cfn-cloudwatch-alarms-okactions
