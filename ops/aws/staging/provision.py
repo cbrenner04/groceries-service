@@ -70,6 +70,16 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _create_owned_work_dir(parent_dir: Path | None) -> Path:
+    if parent_dir is not None:
+        parent_dir.mkdir(parents=True, exist_ok=True)
+        owned = Path(tempfile.mkdtemp(prefix="groceries-staging-provision-", dir=str(parent_dir)))
+    else:
+        owned = Path(tempfile.mkdtemp(prefix="groceries-staging-provision-"))
+    os.chmod(owned, 0o700)
+    return owned
+
+
 def default_resolve_runner_ipv4() -> str:
     try:
         with urllib.request.urlopen("https://api.ipify.org", timeout=10) as response:
@@ -201,10 +211,7 @@ def provision_staging(
     ip = ""
     ssh_host_key = ""
     local_ssh_configured = False
-
-    work_dir = config.work_dir or Path(tempfile.mkdtemp(prefix="groceries-staging-provision-"))
-    work_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(work_dir, 0o700)
+    owned_work_dir: Path | None = None
 
     def mark_create_attempted() -> None:
         nonlocal create_attempted, create_output_written
@@ -217,6 +224,7 @@ def provision_staging(
         ip = allocated_ip
 
     try:
+        owned_work_dir = _create_owned_work_dir(config.work_dir)
         try:
             lightsail.validate_github_run_attempt_id(config.run_id)
             parsed_expiry = lightsail.parse_utc_timestamp(config.expires_at)
@@ -251,7 +259,7 @@ def provision_staging(
         except firewall.FirewallValidationError as exc:
             raise RuntimeError("The runner public IPv4 is not a routable address.") from exc
 
-        known_hosts_path = work_dir / "known-hosts"
+        known_hosts_path = owned_work_dir / "known-hosts"
         try:
             created = host.create_staging_host(
                 lightsail_client,
@@ -283,7 +291,7 @@ def provision_staging(
             instance_name=created.instance_name,
             expected_ip=ip,
             host_key=ssh_host_key,
-            temp_parent=work_dir,
+            temp_parent=owned_work_dir,
             runner=ssh_runner,
         ) as session:
             _bootstrap_and_prepare_db(lightsail_client, session, created=created, config=config, now=now)
@@ -304,7 +312,7 @@ def provision_staging(
                 ssh_runner=ssh_runner,
                 now=now,
                 sleep=sleep,
-                temp_parent=work_dir,
+                temp_parent=owned_work_dir,
             )
         except proxy.ProxyError as exc:
             raise RuntimeError(f"HTTPS publication failed for run {config.run_id}.") from exc
@@ -345,6 +353,19 @@ def provision_staging(
     except Exception as exc:
         provision_error = github.sanitize_single_line(str(exc), secrets=masked_secrets)
     finally:
+        cleanup_error = ""
+        if owned_work_dir is not None and owned_work_dir.exists():
+            try:
+                shutil.rmtree(owned_work_dir)
+            except OSError as exc:
+                cleanup_error = github.sanitize_single_line(
+                    f"Temporary work directory cleanup failed: {exc}",
+                    secrets=masked_secrets,
+                )
+        if cleanup_error:
+            host_ready = False
+            provision_error = f"{provision_error}; {cleanup_error}" if provision_error else cleanup_error
+
         outputs: dict[str, str] = {
             "host_ready": "true" if host_ready else "false",
             "provision_error": provision_error,
@@ -355,8 +376,6 @@ def provision_staging(
         if not create_output_written:
             outputs["create_attempted"] = "true" if create_attempted else "false"
         github.write_outputs(outputs, config.output_file, secrets=masked_secrets)
-        if work_dir.exists():
-            shutil.rmtree(work_dir, ignore_errors=True)
 
     return ProvisionResult(
         host_ready=host_ready,

@@ -3,6 +3,9 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
+import shutil
+import stat
 import struct
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -13,7 +16,7 @@ from unittest import mock
 from botocore.exceptions import EndpointConnectionError
 
 from ops.aws import cli
-from ops.aws.lib import firewall, lightsail, ssh
+from ops.aws.lib import firewall, github, lightsail, route53, ssh
 from ops.aws.staging import host, provision, proxy
 from ops.aws.tests import support
 
@@ -643,7 +646,9 @@ class TestStagingProvisionLifecycle(support.OfflineTestCase):
         self.assertEqual(result.ssh_host_key, VALID_HOST_KEY)
         self.assertIn("bootstrap", result.provision_error.lower())
         self.assertTrue(any("rm -rf -- /tmp/groceries-bootstrap.AbCd1234" in c for c in commands))
-        self.assertFalse((self.paths.tmpdir / "provision-work").exists())
+        parent_work_dir = self.paths.tmpdir / "provision-work"
+        self.assertTrue(parent_work_dir.is_dir())
+        self.assertEqual(list(parent_work_dir.iterdir()), [])
 
     def test_failed_https_publication_preserves_outputs(self) -> None:
         ls_client, ls_stub = support.make_stubbed_client("lightsail")
@@ -831,6 +836,357 @@ class TestStagingProvisionLifecycle(support.OfflineTestCase):
         ls_stub.assert_no_pending_responses()
         r53_stub.assert_no_pending_responses()
         s3_stub.assert_no_pending_responses()
+
+
+class TestWorkDirSafety(support.OfflineTestCase):
+    def _make_config(
+        self,
+        *,
+        work_dir: Path | None,
+        bundle: str = "micro_3_0",
+        local_ssh_ipv4: str = "",
+        interactive: bool = False,
+    ) -> provision.ProvisionConfig:
+        return provision.ProvisionConfig(
+            run_id=RUN_ID,
+            expires_at=EXPIRY,
+            bundle=bundle,
+            interactive=interactive,
+            local_ssh_ipv4=local_ssh_ipv4,
+            hosted_zone_id=ZONE_ID,
+            host_key_bucket=HOST_KEY_BUCKET,
+            tls_bucket=TLS_BUCKET,
+            release_dir=_create_release_dir(self.paths.root),
+            release_commit=RELEASE_COMMIT,
+            release_sha256=RELEASE_SHA256,
+            work_dir=work_dir,
+            output_file=self.paths.github_output,
+        )
+
+    def _stub_full_success(
+        self,
+        ls_stub: Any,
+        r53_stub: Any,
+        s3_stub: Any,
+        *,
+        token: str,
+    ) -> None:
+        object_key = f"ssh-host-keys/{RUN_ID}/{token}"
+        r53_stub.add_response("list_resource_record_sets", _absent_dns_response())
+        ls_stub.add_response("create_instances", _op_response("op-create"))
+        ls_stub.add_response("get_operation", _op_done("op-create"), {"operationId": "op-create"})
+        ls_stub.add_response("get_instance", {"instance": _staging_instance()})
+        ls_stub.add_response("put_instance_public_ports", _single_op_response("op-fw"))
+        ls_stub.add_response("get_operation", _op_done("op-fw"), {"operationId": "op-fw"})
+        ls_stub.add_response("get_instance", {"instance": _staging_instance()})
+        s3_stub.add_response(
+            "list_objects_v2",
+            {
+                "KeyCount": 1,
+                "IsTruncated": False,
+                "Contents": [{"Key": object_key, "Size": 80, "LastModified": self.clock.now()}],
+            },
+        )
+        s3_stub.add_response("get_object", {"Body": io.BytesIO(f"{VALID_HOST_KEY} root@host\n".encode("utf-8"))})
+        ls_stub.add_response("get_instance", {"instance": _staging_instance()})
+        ls_stub.add_response("get_instance_access_details", _access_details())
+        ls_stub.add_response("get_instance", {"instance": _staging_instance()})
+
+    def _make_sentinel_dir(self, name: str = "caller-dir", mode: int = 0o755) -> tuple[Path, Path]:
+        parent = self.paths.tmpdir / name
+        parent.mkdir()
+        os.chmod(parent, mode)
+        sentinel = parent / "keep.txt"
+        sentinel.write_text("unrelated caller data\n", encoding="utf-8")
+        return parent, sentinel
+
+    def test_invalid_input_preserves_existing_work_dir_permissions_and_sentinel(self) -> None:
+        parent, sentinel = self._make_sentinel_dir()
+        ls_client, ls_stub = support.make_stubbed_client("lightsail")
+        r53_client, r53_stub = support.make_stubbed_client("route53")
+        s3_client, s3_stub = support.make_stubbed_client("s3")
+
+        with ls_stub, r53_stub, s3_stub:
+            result = provision.provision_staging(
+                self._make_config(work_dir=parent, bundle="invalid_bundle"),
+                lightsail_client=ls_client,
+                route53_client=r53_client,
+                s3_client=s3_client,
+                resolve_runner_ipv4=lambda: RUNNER_IP,
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+                sleep=self.clock.sleep,
+            )
+
+        self.assertFalse(result.host_ready)
+        self.assertFalse(result.create_attempted)
+        self.assertTrue(parent.is_dir())
+        self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o755)
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "unrelated caller data\n")
+        self.assertEqual(list(parent.iterdir()), [sentinel])
+
+    def test_success_scopes_private_files_to_unique_owned_child_and_preserves_parent(self) -> None:
+        parent, sentinel = self._make_sentinel_dir()
+        observed: dict[str, Path] = {}
+        child_modes: list[int] = []
+        orig_create_host = host.create_staging_host
+        orig_open_ssh = ssh.open_ssh_session
+
+        def spy_create_host(*args: Any, **kwargs: Any) -> Any:
+            known_hosts_path: Path = kwargs["known_hosts_path"]
+            observed["known_hosts_parent"] = known_hosts_path.parent
+            child_modes.append(stat.S_IMODE(known_hosts_path.parent.stat().st_mode))
+            return orig_create_host(*args, **kwargs)
+
+        def spy_open_ssh(*args: Any, **kwargs: Any) -> Any:
+            observed["ssh_temp_parent"] = kwargs["temp_parent"]
+            return orig_open_ssh(*args, **kwargs)
+
+        def spy_publish_proxy(*_args: Any, **kwargs: Any) -> None:
+            observed["proxy_temp_parent"] = kwargs["temp_parent"]
+
+        def fake_ssh(cmd: list[str], **_kwargs: Any) -> Any:
+            if "mktemp -d /tmp/groceries-bootstrap." in cmd[-1]:
+                return support.make_completed_process(cmd, 0, stdout="/tmp/groceries-bootstrap.AbCd1234\n")
+            return support.make_completed_process(cmd, 0)
+
+        ls_client, ls_stub = support.make_stubbed_client("lightsail")
+        r53_client, r53_stub = support.make_stubbed_client("route53")
+        s3_client, s3_stub = support.make_stubbed_client("s3")
+        token = "1" * 32
+        self._stub_full_success(ls_stub, r53_stub, s3_stub, token=token)
+
+        with (
+            ls_stub,
+            r53_stub,
+            s3_stub,
+            mock.patch.object(host, "create_staging_host", side_effect=spy_create_host),
+            mock.patch.object(ssh, "open_ssh_session", side_effect=spy_open_ssh),
+            mock.patch.object(proxy, "publish_staging_proxy", side_effect=spy_publish_proxy),
+        ):
+            result = provision.provision_staging(
+                self._make_config(work_dir=parent),
+                lightsail_client=ls_client,
+                route53_client=r53_client,
+                s3_client=s3_client,
+                resolve_runner_ipv4=lambda: RUNNER_IP,
+                user_data_generator=lambda _b, _k, _p: "#!/bin/bash\n",
+                token_factory=lambda: token,
+                ssh_runner=fake_ssh,
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+                sleep=self.clock.sleep,
+            )
+
+        self.assertTrue(result.host_ready)
+        self.assertTrue(result.create_attempted)
+        owned_child = observed["known_hosts_parent"]
+        self.assertEqual(owned_child.parent, parent)
+        self.assertNotEqual(owned_child, parent)
+        self.assertEqual(observed["ssh_temp_parent"], owned_child)
+        self.assertEqual(observed["proxy_temp_parent"], owned_child)
+        self.assertEqual(child_modes, [0o700])
+        self.assertFalse(owned_child.exists())
+        self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o755)
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "unrelated caller data\n")
+        self.assertEqual(list(parent.iterdir()), [sentinel])
+
+    def test_failed_provisioning_and_output_write_failure_clean_owned_child_and_preserve_parent(self) -> None:
+        parent, sentinel = self._make_sentinel_dir()
+
+        # Case 1: Failed provisioning (occupied DNS).
+        ls_c1, ls_s1 = support.make_stubbed_client("lightsail")
+        r53_c1, r53_s1 = support.make_stubbed_client("route53")
+        s3_c1, s3_s1 = support.make_stubbed_client("s3")
+        r53_s1.add_response("list_resource_record_sets", _occupied_dns_response())
+        with ls_s1, r53_s1, s3_s1:
+            result = provision.provision_staging(
+                self._make_config(work_dir=parent),
+                lightsail_client=ls_c1,
+                route53_client=r53_c1,
+                s3_client=s3_c1,
+                resolve_runner_ipv4=lambda: RUNNER_IP,
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+                sleep=self.clock.sleep,
+            )
+        self.assertFalse(result.host_ready)
+        self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o755)
+        self.assertEqual(list(parent.iterdir()), [sentinel])
+
+        # Case 2: Failure while writing final outputs still cleans up owned child.
+        ls_c2, ls_s2 = support.make_stubbed_client("lightsail")
+        r53_c2, r53_s2 = support.make_stubbed_client("route53")
+        s3_c2, s3_s2 = support.make_stubbed_client("s3")
+        r53_s2.add_response("list_resource_record_sets", _occupied_dns_response())
+        with (
+            ls_s2,
+            r53_s2,
+            s3_s2,
+            mock.patch.object(github, "write_outputs", side_effect=OSError("disk full")),
+        ):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                provision.provision_staging(
+                    self._make_config(work_dir=parent),
+                    lightsail_client=ls_c2,
+                    route53_client=r53_c2,
+                    s3_client=s3_c2,
+                    resolve_runner_ipv4=lambda: RUNNER_IP,
+                    now=self.clock.now,
+                    monotonic=self.clock.monotonic,
+                    sleep=self.clock.sleep,
+                )
+        self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o755)
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "unrelated caller data\n")
+        self.assertEqual(list(parent.iterdir()), [sentinel])
+
+    def test_symlink_and_initially_missing_parent_directories_are_safe(self) -> None:
+        # Symlink pointing to a fixture directory with sentinel.
+        real_dir, sentinel = self._make_sentinel_dir("real-target", mode=0o755)
+        link_dir = self.paths.tmpdir / "work-link"
+        link_dir.symlink_to(real_dir)
+
+        ls_c1, ls_s1 = support.make_stubbed_client("lightsail")
+        r53_c1, r53_s1 = support.make_stubbed_client("route53")
+        s3_c1, s3_s1 = support.make_stubbed_client("s3")
+        with ls_s1, r53_s1, s3_s1:
+            result1 = provision.provision_staging(
+                self._make_config(work_dir=link_dir, bundle="bad"),
+                lightsail_client=ls_c1,
+                route53_client=r53_c1,
+                s3_client=s3_c1,
+                resolve_runner_ipv4=lambda: RUNNER_IP,
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+                sleep=self.clock.sleep,
+            )
+        self.assertFalse(result1.host_ready)
+        self.assertTrue(link_dir.is_symlink())
+        self.assertTrue(real_dir.is_dir())
+        self.assertEqual(stat.S_IMODE(real_dir.stat().st_mode), 0o755)
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "unrelated caller data\n")
+        self.assertEqual(list(real_dir.iterdir()), [sentinel])
+
+        # Initially missing parent directory is created without leaving children behind.
+        missing_parent = self.paths.tmpdir / "missing" / "nested-parent"
+        self.assertFalse(missing_parent.exists())
+        ls_c2, ls_s2 = support.make_stubbed_client("lightsail")
+        r53_c2, r53_s2 = support.make_stubbed_client("route53")
+        s3_c2, s3_s2 = support.make_stubbed_client("s3")
+        with ls_s2, r53_s2, s3_s2:
+            result2 = provision.provision_staging(
+                self._make_config(work_dir=missing_parent, bundle="bad"),
+                lightsail_client=ls_c2,
+                route53_client=r53_c2,
+                s3_client=s3_c2,
+                resolve_runner_ipv4=lambda: RUNNER_IP,
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+                sleep=self.clock.sleep,
+            )
+        self.assertFalse(result2.host_ready)
+        self.assertTrue(missing_parent.is_dir())
+        self.assertEqual(list(missing_parent.iterdir()), [])
+
+    def test_default_runner_and_local_cases_isolate_invocations_and_surface_cleanup_errors(self) -> None:
+        # Local default (work_dir=None) creates unique children in TMPDIR and leaves unrelated files intact.
+        unrelated = self.paths.tmpdir / "other-temp-file.txt"
+        unrelated.write_text("keep\n", encoding="utf-8")
+        seen_children: list[Path] = []
+        orig_rmtree = shutil.rmtree
+
+        def record_rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+            seen_children.append(Path(path))
+            orig_rmtree(path, *args, **kwargs)
+
+        for _ in range(2):
+            ls_c, ls_s = support.make_stubbed_client("lightsail")
+            r53_c, r53_s = support.make_stubbed_client("route53")
+            s3_c, s3_s = support.make_stubbed_client("s3")
+            with ls_s, r53_s, s3_s, mock.patch.object(shutil, "rmtree", side_effect=record_rmtree):
+                provision.provision_staging(
+                    self._make_config(work_dir=None, bundle="bad"),
+                    lightsail_client=ls_c,
+                    route53_client=r53_c,
+                    s3_client=s3_c,
+                    resolve_runner_ipv4=lambda: RUNNER_IP,
+                    now=self.clock.now,
+                    monotonic=self.clock.monotonic,
+                    sleep=self.clock.sleep,
+                )
+        self.assertEqual(len(seen_children), 2)
+        self.assertNotEqual(seen_children[0], seen_children[1])
+        self.assertEqual(unrelated.read_text(encoding="utf-8"), "keep\n")
+
+        # Runner default (RUNNER_TEMP) uses RUNNER_TEMP/staging-provision as a parent without deleting it.
+        runner_temp = self.paths.tmpdir / "runner-temp"
+        runner_parent = runner_temp / "staging-provision"
+        runner_parent.mkdir(parents=True)
+        os.chmod(runner_parent, 0o755)
+        runner_sentinel = runner_parent / "sibling-keep"
+        runner_sentinel.write_text("sibling\n", encoding="utf-8")
+
+        captured_configs: list[provision.ProvisionConfig] = []
+
+        def fake_provision_staging(cfg: provision.ProvisionConfig, **_kwargs: Any) -> provision.ProvisionResult:
+            captured_configs.append(cfg)
+            return provision.ProvisionResult(
+                host_ready=True,
+                create_attempted=False,
+                provision_error="",
+                ip="",
+                ssh_host_key="",
+                local_ssh_configured=False,
+            )
+
+        with (
+            mock.patch.dict("os.environ", {"RUNNER_TEMP": str(runner_temp)}),
+            mock.patch.object(provision, "provision_staging", side_effect=fake_provision_staging),
+            mock.patch.object(lightsail, "make_lightsail_client", return_value=object()),
+            mock.patch.object(route53, "make_route53_client", return_value=object()),
+            mock.patch.object(host, "make_s3_client", return_value=object()),
+        ):
+            code = cli.main(["staging", "provision"], stdout=io.StringIO(), stderr=io.StringIO())
+        self.assertEqual(code, cli.EXIT_OK)
+        self.assertEqual(captured_configs[0].work_dir, runner_parent.resolve())
+        self.assertEqual(stat.S_IMODE(runner_parent.stat().st_mode), 0o755)
+        self.assertEqual(runner_sentinel.read_text(encoding="utf-8"), "sibling\n")
+
+        # Cleanup failure preserves failure status, redacts secrets and surfaces cleanup error safely.
+        parent, sentinel = self._make_sentinel_dir("cleanup-err-parent")
+        ls_c3, ls_s3 = support.make_stubbed_client("lightsail")
+        r53_c3, r53_s3 = support.make_stubbed_client("route53")
+        s3_c3, s3_s3 = support.make_stubbed_client("s3")
+        leaked_children: list[Path] = []
+
+        def failing_rmtree(path: Any, *_args: Any, **_kwargs: Any) -> None:
+            leaked_children.append(Path(path))
+            raise PermissionError(f"cannot remove child for {OPERATOR_IP}\nline2")
+
+        with ls_s3, r53_s3, s3_s3, mock.patch.object(shutil, "rmtree", side_effect=failing_rmtree):
+            result = provision.provision_staging(
+                self._make_config(work_dir=parent, bundle="bad", local_ssh_ipv4=OPERATOR_IP),
+                lightsail_client=ls_c3,
+                route53_client=r53_c3,
+                s3_client=s3_c3,
+                resolve_runner_ipv4=lambda: RUNNER_IP,
+                now=self.clock.now,
+                monotonic=self.clock.monotonic,
+                sleep=self.clock.sleep,
+                mask_stream=io.StringIO(),
+            )
+        self.assertFalse(result.host_ready)
+        self.assertIn("Unsupported staging bundle", result.provision_error)
+        self.assertIn("cleanup", result.provision_error.lower())
+        self.assertNotIn(OPERATOR_IP, result.provision_error)
+        self.assertNotIn("\n", result.provision_error)
+        outputs = self.paths.read_github_outputs()
+        self.assertEqual(outputs["host_ready"], "false")
+        self.assertIn("cleanup", outputs["provision_error"].lower())
+        self.assertNotIn(OPERATOR_IP, outputs["provision_error"])
+        for child in leaked_children:
+            if child.exists():
+                orig_rmtree(child)
 
 
 if __name__ == "__main__":
