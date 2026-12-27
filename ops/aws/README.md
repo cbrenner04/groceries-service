@@ -147,11 +147,51 @@ code pending the follow-ups documented below.
 | --- | --- |
 | Offline lifecycle and workflow contracts | 195 local tests passed. Covered by `test_lifecycle.py` and `test_workflow_contracts.py`. Simulated build, AWS, GitHub and host boundaries exercise retained-source promotion after stop, repeated authorization, stale stop, noninteractive teardown, DNS failure, lost create response, expiry after interruption, and rollback and firewall restoration. |
 | Ruby and workflow checks | Locally, 223 RSpec examples passed with 100% line coverage. RuboCop found zero offenses in 63 files. Bash syntax and actionlint passed. |
-| Ruby CI, Test AWS automation and clean-container Build AWS release | See the verification PR for candidate run links and results. Check that both build and verify jobs pass for the candidate revision. Build uses path filters, so use the build-only dispatch if the PR does not trigger it. |
-| Authorized staging handoff | Pending authorization and confirmation that the shared hostname is free. No live run IDs, E2E or cleanup results have been recorded. |
-| Disposable forced rollback, success and final cleanup | Pending the staging handoff and local E2E. |
+| Ruby CI, Test AWS automation and clean-container Build AWS release | Passed for [PR #505][verification-pr]. The merged revision also passed both post-merge checks and the source staging build and verify jobs. |
+| Authorized staging handoff | Source provisioning, artifacts, both authorizations and cleanup passed. The full local suite failed. E2E confirmation remains pending. |
+| Disposable forced rollback, success, stale stop against a successor and noninteractive cleanup | Pending a passing full local suite and a fresh trial. |
 | Maintenance rehearsals | Live replacement-host recovery, sizing, recovery email and successful SQL restore need separate evidence. |
 | Production | Production activation, infrastructure changes, backup, restore and access to secrets are outside this trial. |
+
+### December 27, 2026 verification
+
+The candidate `ed757e8` passed [Ruby CI][candidate-ruby], [Test AWS automation][candidate-aws], and
+[both clean-container build jobs][candidate-build]. That build used trusted default-branch tooling and the
+candidate as the service revision. The merged tree `571734d` matched the candidate tree and passed
+[post-merge Ruby CI][merged-ruby] and [post-merge Test AWS automation][merged-aws].
+
+The authorized browser-only [source run][live-source] used the merged default-branch revision. Its clean-container
+build, artifact verification, provision and finalize jobs passed. Public HTTPS returned the expected 401 for the
+protected API and 200 for the frontend. The retained connection record matched the live host, its DNS and its
+expiry `2026-12-28T15:21:25Z`. The database port was private.
+
+| Source release field | Verified value |
+| --- | --- |
+| Run ID and attempt | `52128794039-1` |
+| Service commit | `571734dd4c479ab5c0562aaaab23c7014e550d5a` |
+| Release artifact ID | `17984205722` |
+| Release SHA-256 | `0fbec66071b80c348e39729611426cfd061a3e22e8173fe3d18e0c57e258ec53` |
+
+An independent artifact download matched the recorded commit and SHA-256. The [first authorization][authorize-first]
+installed one operator CIDR. The [repeat authorization][authorize-repeat] reported existing access.
+
+The unchanged `groceries_features` suite at `bb40756` identified the exact run, commit and release SHA-256 above.
+An initial launch stopped on local DNS resolution before executing examples. Subsequent runs used a public DNS
+resolver and direct HTTPS for the staging hostname in the test process, plus the matching local ChromeDriver.
+The unfiltered headless `ENV=staging bundle exec rspec` run completed with **171 examples, 171 failures**.
+
+Every example hit an error in Capybara 3.40.0's Chrome session reset. Chrome 159.0.8154.113 and ChromeDriver
+159.0.8154.112 rejected `Storage.clearDataForOrigin` with `origin: "*"` as an invalid URL. A local `about:blank`
+probe reproduced the error without staging and accepted the same command for a concrete origin. List requests also
+returned repeated 403 responses. The relationship between those responses and failed session resets remains
+unverified. Verify browser compatibility and session isolation in the feature suite before relying on a new
+full staging result.
+
+The [source stop][source-stop] removed the exact host and DNS record. The [repeat stop][source-repeat-stop]
+reported that the host was already absent. Lightsail showed no remaining staging host, Route 53 and two public
+resolvers confirmed DNS removal, and both source artifacts remained available. No trial ingress remained.
+E2E confirmation was withheld. The target, forced rollback, successful rehearsal, successor protection and
+noninteractive cleanup remain pending.
 
 ### Staging handoff
 
@@ -185,6 +225,17 @@ code pending the follow-ups documented below.
    or temporary ingress remains. Record redacted run links, timestamps, artifact identity, expected and observed
    failures, cleanup and outstanding results. Keep the verification task open until the live evidence is complete.
 
+[verification-pr]: https://github.com/cbrenner04/groceries-service/pull/505
+[candidate-ruby]: https://github.com/cbrenner04/groceries-service/actions/runs/52128134313
+[candidate-aws]: https://github.com/cbrenner04/groceries-service/actions/runs/52128134351
+[candidate-build]: https://github.com/cbrenner04/groceries-service/actions/runs/52128150814
+[merged-ruby]: https://github.com/cbrenner04/groceries-service/actions/runs/52128490897
+[merged-aws]: https://github.com/cbrenner04/groceries-service/actions/runs/52128490894
+[live-source]: https://github.com/cbrenner04/groceries-service/actions/runs/52128794039
+[authorize-first]: https://github.com/cbrenner04/groceries-service/actions/runs/52129943119
+[authorize-repeat]: https://github.com/cbrenner04/groceries-service/actions/runs/52130106125
+[source-stop]: https://github.com/cbrenner04/groceries-service/actions/runs/52134708295
+[source-repeat-stop]: https://github.com/cbrenner04/groceries-service/actions/runs/52134840229
 [baseline-inventory]: https://github.com/cbrenner04/groceries-service/blob/a71e1b5/ops/aws/README.md
 [local-staging]: https://github.com/cbrenner04/groceries_features#disposable-aws-staging
 
