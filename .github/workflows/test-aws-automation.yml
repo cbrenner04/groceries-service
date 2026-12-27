@@ -1,0 +1,78 @@
+name: Test AWS automation
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - bin/aws
+      - ops/aws/**
+      - .github/workflows/**
+  pull_request:
+    paths:
+      - bin/aws
+      - ops/aws/**
+      - .github/workflows/**
+
+permissions:
+  contents: read
+
+jobs:
+  test-aws-automation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up AWS automation runtime
+        run: ops/aws/setup-runner.sh
+
+      - name: Check CLI help
+        run: ./bin/aws --help
+
+      - name: Run offline AWS automation tests
+        run: python -m unittest discover -s ops/aws/tests -p 'test_*.py' -v
+
+      - name: Check shell syntax
+        run: |
+          set -euo pipefail
+          files=(bin/aws)
+          while IFS= read -r -d '' script; do
+            files+=("$script")
+          done < <(find ops/aws -type f -name '*.sh' -print0 | sort -z)
+          test "${#files[@]}" -gt 1
+          for file in "${files[@]}"; do
+            bash -n "$file"
+          done
+
+      - name: Lint AWS workflows with pinned actionlint
+        run: |
+          set -euo pipefail
+          version="1.7.12"
+          archive="actionlint_${version}_linux_amd64.tar.gz"
+          sha256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          work_dir="$RUNNER_TEMP/actionlint"
+          mkdir -p "$work_dir"
+          curl --fail --show-error --silent --location --retry 3 \
+            "https://github.com/rhysd/actionlint/releases/download/v${version}/${archive}" \
+            --output "$work_dir/$archive"
+          printf '%s  %s\n' "$sha256" "$work_dir/$archive" | sha256sum --check --strict
+          tar -xzf "$work_dir/$archive" -C "$work_dir" actionlint
+          printf 'self-hosted-runner:\n  labels:\n    - ubuntu-26.04\n' > "$work_dir/actionlint.yaml"
+          "$work_dir/actionlint" -config-file "$work_dir/actionlint.yaml" \
+            -ignore 'shellcheck reported issue in this script: SC(2016|2129):(info|style):' \
+            .github/workflows/build-aws-release.yml \
+            .github/workflows/deploy-aws-release.yml \
+            .github/workflows/expire-staging.yml \
+            .github/workflows/manage-staging.yml \
+            .github/workflows/run-staging.yml \
+            .github/workflows/test-aws-automation.yml \
+            .github/workflows/verify-staging-access.yml
