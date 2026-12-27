@@ -373,5 +373,73 @@ class TestWorkflowAndCliWiringContracts(support.OfflineTestCase):
         self.assertTrue((support.AWS_DIR / "staging-host-key.py").is_file())
 
 
+class TestManagementWorkflowContract(support.OfflineTestCase):
+    def test_workflows_validate_trusted_requests_before_oidc(self) -> None:
+        workflows = support.SERVICE_ROOT / ".github" / "workflows"
+        for filename, validate, execute, environment, group in (
+            ("manage-staging.yml", "validate-request", "authorize", "staging", "groceries-aws-staging"),
+            ("expire-staging.yml", "validate-cleanup", "expire", "staging-cleanup", "expire-aws-staging"),
+        ):
+            with self.subTest(workflow=filename):
+                workflow = (workflows / filename).read_text()
+                ordered = [
+                    "actions/checkout@", "ref: ${{ github.sha }}", "ops/aws/setup-runner.sh",
+                    f"./bin/aws staging {validate}", "aws-actions/configure-aws-credentials@",
+                    f"./bin/aws staging {execute}",
+                ]
+                positions = [workflow.index(item) for item in ordered]
+                self.assertEqual(positions, sorted(positions))
+                self.assertIn(f"environment: {environment}\n", workflow)
+                self.assertIn(f"group: {group}\n", workflow)
+                self.assertIn("allowed-account-ids: ${{ steps.", workflow)
+                self.assertIn("cancel-in-progress: false", workflow)
+
+        management = (workflows / "manage-staging.yml").read_text()
+        for field in ("action", "run_id", "operator_ipv4"):
+            self.assertIn(f"      {field}:\n", management)
+        self.assertIn("github.event.repository.default_branch", management)
+        self.assertNotIn("inputs.operator_ipv4", management)
+        self.assertIn("if: always()", management)
+        self.assertIn("./bin/aws staging stop", management)
+        cleanup = (workflows / "expire-staging.yml").read_text()
+        self.assertIn('cron: "19 * * * *"', cleanup)
+        self.assertIn("workflow_dispatch:", cleanup)
+
+
+    def test_legacy_launchers_forward_arguments_and_keep_caller_directory(self) -> None:
+        root = self.paths.tmpdir / "service checkout"
+        scripts = root / "ops" / "aws"
+        scripts.mkdir(parents=True)
+        launcher = root / "bin" / "aws"
+        launcher.parent.mkdir()
+        launcher.write_text(
+            '#!/usr/bin/env bash\nprintf "%s\\n" "$PWD" "$@" "$STAGING_KNOWN_HOSTS_FILE"\nexit "$FAKE_STATUS"\n',
+            encoding="utf-8",
+        )
+        launcher.chmod(0o700)
+        for script, args, command, invalid_status in (
+            ("manage-staging.sh", ["authorize", RUN_ID, OPERATOR_IP], ["authorize"], 1),
+            ("expire-staging.sh", [], ["expire"], 2),
+            ("staging-host.sh", ["create", RUN_ID, EXPIRY, f"{OPERATOR_IP}/32"], ["host", "create"], 2),
+            ("staging-dns.sh", ["remove", RUN_ID], ["dns", "remove"], 1),
+        ):
+            with self.subTest(script=script):
+                entry = scripts / script
+                entry.write_bytes((support.AWS_DIR / script).read_bytes())
+                # The copied compatibility launchers run only the fake local CLI above.
+                for cli_status, script_status in (("0", 0), ("2", invalid_status), ("9", 9)):
+                    result = self.run_allowed_command(
+                        ["bash", "-c", 'bash "$@"', "test-launcher", str(entry), *args],
+                        cwd=self.paths.tmpdir,
+                        extra_env={"FAKE_STATUS": cli_status, "STAGING_KNOWN_HOSTS_FILE": "relative/pin"},
+                    )
+                    self.assertEqual(result.returncode, script_status, result.stderr)
+                    forwarded = args[1:] if script != "expire-staging.sh" else args
+                    self.assertEqual(
+                        result.stdout.splitlines(),
+                        [str(self.paths.tmpdir.resolve()), "staging", *command, *forwarded, "relative/pin"],
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

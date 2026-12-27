@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
 import re
+import subprocess
 import sys
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -114,3 +116,37 @@ def emit_error(message: str, *, secrets: Iterable[str] = (), stream: TextIO | No
     target = stream if stream is not None else sys.stderr
     target.write(f"::error::{sanitize_single_line(message, secrets=secrets)}\n")
     target.flush()
+
+
+def read_dispatch_inputs(event_path: str) -> Mapping[str, str]:
+    try:
+        event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise GitHubOutputError("Could not read GitHub dispatch inputs.") from exc
+    inputs = event.get("inputs") if isinstance(event, dict) else None
+    if not isinstance(inputs, dict) or any(
+        value is not None and not isinstance(value, str) for value in inputs.values()
+    ):
+        raise GitHubOutputError("Invalid GitHub dispatch inputs.")
+    return {key: value or "" for key, value in inputs.items()}
+
+
+def require_successful_staging_attempt(repository: str, default_branch: str, run_id: str, attempt: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or not default_branch:
+        raise GitHubOutputError("Set the GitHub repository and default branch before authorizing staging.")
+    error = "Authorize requires a successful provisioning attempt on the default branch."
+    try:
+        result = subprocess.run(
+            ["gh", "api", f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}"],
+            capture_output=True, text=True, check=True, timeout=30,
+        )
+        details = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise GitHubOutputError(error) from exc
+
+    expected = {
+        "id": run_id, "run_attempt": attempt, "path": ".github/workflows/run-staging.yml",
+        "head_branch": default_branch, "event": "workflow_dispatch", "status": "completed", "conclusion": "success",
+    }
+    if not isinstance(details, dict) or any(str(details.get(key)) != value for key, value in expected.items()):
+        raise GitHubOutputError(error)

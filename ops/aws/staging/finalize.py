@@ -56,6 +56,7 @@ def teardown_staging_run(
         notes.append(f"Invalid teardown parameters: {exc}")
         return _record_result(False, notes, output_file)
 
+    ownership: lightsail.StagingOwnership | None = None
     ip: str | None = staging_ipv4.strip() or None
     if ip is not None:
         try:
@@ -118,19 +119,19 @@ def teardown_staging_run(
             expected_ip = ip
 
             def revalidate_host() -> None:
+                nonlocal ownership
+                if ownership is not None:
+                    host.revalidate_staging_host(lightsail_client, ownership)
+                    return
                 current = lightsail.get_instance(lightsail_client, instance_name)
-                if current.status != lightsail.InstanceLookupStatus.FOUND or current.instance is None:
+                if current.instance is None:
                     raise lightsail.LightsailOwnershipError(
                         f"Cannot confirm DNS ownership because host {instance_name} is absent."
                     )
-                owned = lightsail.extract_staging_ownership(
-                    current.instance,
-                    expected_run_id=validated_run_id,
-                    github_run_attempt=True,
-                    require_running=False,
-                    require_unexpired=False,
+                ownership = lightsail.extract_staging_ownership(
+                    current.instance, expected_run_id=validated_run_id, github_run_attempt=True,
                 )
-                if owned.public_ip != expected_ip:
+                if ownership.public_ip != expected_ip:
                     raise lightsail.LightsailOwnershipError(
                         f"Host {instance_name} public IPv4 no longer matches DNS target."
                     )
@@ -173,6 +174,8 @@ def teardown_staging_run(
             lightsail_client,
             validated_run_id,
             github_run_attempt=True,
+            expected=ownership,
+            expected_ip=ip,
             sleep=sleep,
         )
     except host.HostDeletionError as exc:
