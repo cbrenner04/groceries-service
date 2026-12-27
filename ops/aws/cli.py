@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import redirect_stderr, redirect_stdout
@@ -10,18 +9,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
+from ops.aws.lib import github
+
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_USAGE = 2
-
-_OUTPUT_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
-_SECRET_PATTERNS = (
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
-    re.compile(r"(?i)(X-Amz-(?:Signature|Security-Token|Credential)=)[^&\s]+"),
-    re.compile(r"(?i)(Authorization:\s*(?:Bearer|Token)\s+)\S+"),
-    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
-)
 
 
 class CliError(Exception):
@@ -48,19 +40,8 @@ class CommandSpec:
     handler: Callable[[argparse.Namespace], int]
 
 
-COMMANDS: tuple[CommandSpec, ...] = ()
-
-
 def sanitize_text(text: str, secrets: Iterable[str] = ()) -> str:
-    sanitized = text.replace("\r", "")
-    for secret in sorted({value for value in secrets if value}, key=len, reverse=True):
-        sanitized = sanitized.replace(secret, "[REDACTED]")
-    for pattern in _SECRET_PATTERNS:
-        if pattern.groups:
-            sanitized = pattern.sub(r"\1[REDACTED]", sanitized)
-        else:
-            sanitized = pattern.sub("[REDACTED]", sanitized)
-    return sanitized
+    return github.sanitize_text(text, secrets=secrets)
 
 
 def resolve_path(raw_path: str | Path, *, cwd: Path | None = None) -> Path:
@@ -75,23 +56,10 @@ def resolve_path(raw_path: str | Path, *, cwd: Path | None = None) -> Path:
 
 
 def write_github_outputs(outputs: Mapping[str, str], output_file: Path | None = None) -> None:
-    target = output_file
-    if target is None:
-        env_path = os.environ.get("GITHUB_OUTPUT", "").strip()
-        if not env_path:
-            return
-        target = Path(env_path)
-
-    lines: list[str] = []
-    for key, value in outputs.items():
-        if not _OUTPUT_KEY_PATTERN.match(key):
-            raise ValidationError(f"Invalid GitHub output key: {key!r}")
-        if "\n" in value or "\r" in value:
-            raise ValidationError(f"GitHub output value for {key!r} must be single-line.")
-        lines.append(f"{key}={value}\n")
-
-    with target.open("a", encoding="utf-8") as handle:
-        handle.writelines(lines)
+    try:
+        github.write_outputs(outputs, output_file)
+    except github.GitHubOutputError as exc:
+        raise ValidationError(str(exc)) from exc
 
 
 def append_github_summary(
@@ -100,15 +68,123 @@ def append_github_summary(
     *,
     secrets: Iterable[str] = (),
 ) -> None:
-    target = summary_file
-    if target is None:
-        env_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
-        if not env_path:
-            return
-        target = Path(env_path)
+    github.append_summary(markdown, summary_file, secrets=secrets)
 
-    with target.open("a", encoding="utf-8") as handle:
-        handle.write(sanitize_text(markdown, secrets=secrets))
+
+def _lazy_handler(module_path: str, func_name: str) -> Callable[[argparse.Namespace], int]:
+    def _dispatch(args: argparse.Namespace) -> int:
+        module = __import__(module_path, fromlist=[func_name])
+        return int(getattr(module, func_name)(args))
+
+    return _dispatch
+
+
+def _configure_staging(parser: argparse.ArgumentParser) -> None:
+    subparsers = parser.add_subparsers(dest="staging_action", metavar="ACTION", required=True)
+
+    identity = subparsers.add_parser(
+        "identity",
+        help="Validate staging settings and record run identity.",
+        description="Validate staging settings and record run identity.",
+    )
+    identity.add_argument("--mode", choices=("provision", "finalize"), default="provision")
+    identity.add_argument("--role-arn", default=None)
+    identity.add_argument("--hosted-zone-id", default=None)
+    identity.add_argument("--host-key-bucket", default=None)
+    identity.add_argument("--tls-bucket", default=None)
+    identity.add_argument("--github-run-id", default=None)
+    identity.add_argument("--github-run-attempt", default=None)
+    identity.add_argument("--interactive", default=None)
+    identity.add_argument("--output-file", default=None)
+    identity.set_defaults(_handler=_lazy_handler("ops.aws.staging.provision", "handle_identity"))
+
+    prov = subparsers.add_parser(
+        "provision",
+        help="Provision disposable staging host, bootstrap and publish HTTPS.",
+        description="Provision disposable staging host, bootstrap and publish HTTPS.",
+    )
+    prov.add_argument("--run-id", default=None)
+    prov.add_argument("--expires-at", default=None)
+    prov.add_argument("--bundle", default=None)
+    prov.add_argument("--interactive", default=None)
+    prov.add_argument("--local-ssh-ipv4", default=None)
+    prov.add_argument("--hosted-zone-id", default=None)
+    prov.add_argument("--host-key-bucket", default=None)
+    prov.add_argument("--tls-bucket", default=None)
+    prov.add_argument("--release-dir", default=None)
+    prov.add_argument("--release-commit", default=None)
+    prov.add_argument("--release-sha256", default=None)
+    prov.add_argument("--work-dir", default=None)
+    prov.add_argument("--output-file", default=None)
+    prov.set_defaults(_handler=_lazy_handler("ops.aws.staging.provision", "handle_provision"))
+
+    teardown = subparsers.add_parser(
+        "teardown",
+        help="Remove owned staging DNS and delete the verified Lightsail host.",
+        description="Remove owned staging DNS and delete the verified Lightsail host.",
+    )
+    teardown.add_argument("--run-id", default=None)
+    teardown.add_argument("--hosted-zone-id", default=None)
+    teardown.add_argument("--staging-ipv4", default=None)
+    teardown.add_argument("--output-file", default=None)
+    teardown.set_defaults(_handler=_lazy_handler("ops.aws.staging.finalize", "handle_teardown"))
+
+    connection = subparsers.add_parser(
+        "connection",
+        help="Write the retained staging-connection.json artifact.",
+        description="Write the retained staging-connection.json artifact.",
+    )
+    connection.add_argument("--output", required=True)
+    connection.add_argument("--run-id", default=None)
+    connection.add_argument("--ipv4", default=None)
+    connection.add_argument("--expiry", default=None)
+    connection.add_argument("--ssh-host-key", default=None)
+    connection.add_argument("--service-commit", default=None)
+    connection.add_argument("--release-artifact-id", default=None)
+    connection.add_argument("--release-sha256", default=None)
+    connection.add_argument("--retain-host", default=None)
+    connection.add_argument("--github-ref", default=None)
+    connection.add_argument("--default-branch", default=None)
+    connection.set_defaults(_handler=_lazy_handler("ops.aws.staging.report", "handle_connection"))
+
+    summary = subparsers.add_parser(
+        "summary",
+        help="Publish the AWS staging run summary and final status.",
+        description="Publish the AWS staging run summary and final status.",
+    )
+    summary.add_argument("--summary-file", default=None)
+    summary.add_argument("--run-id", default=None)
+    summary.add_argument("--workflow-run-attempt", default=None)
+    summary.add_argument("--service-commit", default=None)
+    summary.add_argument("--release-artifact-id", default=None)
+    summary.add_argument("--release-sha256", default=None)
+    summary.add_argument("--staging-ipv4", default=None)
+    summary.add_argument("--expiry", default=None)
+    summary.add_argument("--ssh-host-key", default=None)
+    summary.add_argument("--host-ready", default=None)
+    summary.add_argument("--local-ssh-configured", default=None)
+    summary.add_argument("--retain-host", default=None)
+    summary.add_argument("--should-teardown", default=None)
+    summary.add_argument("--teardown-ok", default=None)
+    summary.add_argument("--provision-result", default=None)
+    summary.add_argument("--provision-error", default=None)
+    summary.add_argument("--teardown-note", default=None)
+    summary.add_argument("--mask-secret", action="append", default=[])
+    summary.set_defaults(_handler=_lazy_handler("ops.aws.staging.report", "handle_summary"))
+
+
+def _staging_fallback(_args: argparse.Namespace) -> int:
+    raise ValidationError("Specify a staging subcommand. Run 'bin/aws staging --help' for usage.")
+
+
+COMMANDS: tuple[CommandSpec, ...] = (
+    CommandSpec(
+        name="staging",
+        help="Provision, tear down and report disposable AWS staging runs.",
+        configure=_configure_staging,
+        handler=_staging_fallback,
+    ),
+)
 
 
 class _CliArgumentParser(argparse.ArgumentParser):
@@ -117,11 +193,7 @@ class _CliArgumentParser(argparse.ArgumentParser):
 
 
 def build_parser(commands: Sequence[CommandSpec] = COMMANDS) -> argparse.ArgumentParser:
-    epilog = (
-        "No operational subcommands are registered yet."
-        if not commands
-        else None
-    )
+    epilog = "No operational subcommands are registered yet." if not commands else None
     parser = _CliArgumentParser(
         prog="bin/aws",
         description="AWS automation CLI for groceries-service.",
@@ -131,8 +203,8 @@ def build_parser(commands: Sequence[CommandSpec] = COMMANDS) -> argparse.Argumen
         subparsers = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
         for command in commands:
             subparser = subparsers.add_parser(command.name, help=command.help, description=command.help)
-            command.configure(subparser)
             subparser.set_defaults(_handler=command.handler)
+            command.configure(subparser)
     else:
         parser.add_argument("command", metavar="COMMAND", help="Registered AWS automation command.")
         parser.add_argument("args", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
