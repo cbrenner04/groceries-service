@@ -148,8 +148,8 @@ code pending the follow-ups documented below.
 | Offline lifecycle and workflow contracts | 195 local tests passed. Covered by `test_lifecycle.py` and `test_workflow_contracts.py`. Simulated build, AWS, GitHub and host boundaries exercise retained-source promotion after stop, repeated authorization, stale stop, noninteractive teardown, DNS failure, lost create response, expiry after interruption, and rollback and firewall restoration. |
 | Ruby and workflow checks | Locally, 223 RSpec examples passed with 100% line coverage. RuboCop found zero offenses in 63 files. Bash syntax and actionlint passed. |
 | Ruby CI, Test AWS automation and clean-container Build AWS release | Passed for [PR #505][verification-pr]. The merged revision also passed both post-merge checks and the source staging build and verify jobs. |
-| Authorized staging handoff | Source provisioning, artifacts, both authorizations and cleanup passed. The full local suite failed. E2E confirmation remains pending. |
-| Disposable forced rollback, success, stale stop against a successor and noninteractive cleanup | Pending a passing full local suite and a fresh trial. |
+| Authorized staging handoff | Source provisioning, artifacts, both authorizations and cleanup passed. All 171 examples passed across the December 28 attempt and operator-accepted reruns. |
+| Disposable forced rollback, success, stale stop against a successor and noninteractive cleanup | Verified in the December 28 trial. Both rehearsal attempts restored the original firewall. |
 | Maintenance rehearsals | Live replacement-host recovery, sizing, recovery email and successful SQL restore need separate evidence. |
 | Production | Production activation, infrastructure changes, backup, restore and access to secrets are outside this trial. |
 
@@ -192,6 +192,52 @@ reported that the host was already absent. Lightsail showed no remaining staging
 resolvers confirmed DNS removal, and both source artifacts remained available. No trial ingress remained.
 E2E confirmation was withheld. The target, forced rollback, successful rehearsal, successor protection and
 noninteractive cleanup remain pending.
+
+
+### December 28, 2026 verification
+
+The [browser-only source][final-source] ran on the merged default branch. Its clean-container build, artifact
+verification, provisioning and finalization passed. The retained connection matched the live instance and public
+DNS. The protected API returned 401 and the frontend returned 200. The database port was private.
+[Authorization][final-authorize] set exactly one operator IPv4 rule, and [repeat authorization][final-authorize-repeat]
+reported existing access.
+
+| Source release field | Verified value |
+| --- | --- |
+| Run ID and attempt | `52340130723-1` |
+| Service commit | `571734dd4c479ab5c0562aaaab23c7014e550d5a` |
+| Release artifact ID | `18069441667` |
+| Release SHA-256 | `6230ff3305305df318d62aaedf499e4fb1a1a7ec54c2bac9caefe8e91bfe3978` |
+| Expiry at provision | `2026-12-29T16:51:17Z` |
+
+The configured `groceries_features` suite ran at `8603287` against that exact retained source. The five-worker
+attempt completed 132 examples with two failures. A browser timeout on the frontend held the fifth worker at
+sign-in, so it was interrupted and the parent completed cleanup. The invitation and completed-list refresh
+examples both passed when rerun sequentially. The two files assigned to the interrupted worker passed serially
+with 39 examples and zero failures. Both sequential runs used direct browser access and a staging-only DNS
+override in the test process. All 171 examples passed across the initial attempt and reruns under the operator's
+acceptance rule for this trial. The initial parallel attempt had two failures and an interrupted worker.
+
+The [source stop][final-source-stop] removed the host and exact Route 53 record. The connection artifact and the
+release artifact remained available after teardown.
+
+[Repeat stop][final-repeat-stop] reported that the source host was already absent. The [disposable target][final-target]
+`52346688375-1` started from prior commit `5a0dd861d654b817fec0610b2c6639c11744f9ed`. The two source
+revisions had matching application and schema files.
+
+| Rehearsal evidence | Observed result |
+| --- | --- |
+| [Forced readiness failure][final-forced] | The workflow failed as expected and reported `rolled_back`. The prior commit was running and HTTPS was ready after rollback. Remote cleanup passed and live Lightsail ingress matched the captured original rules. |
+| [Successful activation][final-activate] | Deploy selected the same release artifact from the stopped source. The target reported running commit `571734dd4c479ab5c0562aaaab23c7014e550d5a`. HTTPS, remote cleanup and restoration of the original firewall all passed. |
+| [Stale source stop][final-stale-stop] | The old source was already absent. The successor's ARN, IP, firewall and public HTTPS remained valid, and its exact Route 53 record matched the snapshot taken before stop. |
+| [Target stop][final-target-stop] | Lightsail and Route 53 individually confirmed that the target host and staging record were absent. |
+
+Both deployment runs skipped the production job.
+
+The [noninteractive run][final-noninteractive] `52349540628-1` reached readiness and finalized with
+`RETAIN_HOST=false` and `TEARDOWN_OK=true`. No staging connection artifact was published. Final checks found
+no staging Lightsail host, matching Route 53 record, public staging DNS answer, or local trial SSH tunnel.
+The available source and target release artifacts were preserved.
 
 ### Staging handoff
 
@@ -236,6 +282,17 @@ noninteractive cleanup remain pending.
 [authorize-repeat]: https://github.com/cbrenner04/groceries-service/actions/runs/52130106125
 [source-stop]: https://github.com/cbrenner04/groceries-service/actions/runs/52134708295
 [source-repeat-stop]: https://github.com/cbrenner04/groceries-service/actions/runs/52134840229
+[final-source]: https://github.com/cbrenner04/groceries-service/actions/runs/52340130723
+[final-authorize]: https://github.com/cbrenner04/groceries-service/actions/runs/52341750115
+[final-authorize-repeat]: https://github.com/cbrenner04/groceries-service/actions/runs/52341918279
+[final-source-stop]: https://github.com/cbrenner04/groceries-service/actions/runs/52346352522
+[final-repeat-stop]: https://github.com/cbrenner04/groceries-service/actions/runs/52346563937
+[final-target]: https://github.com/cbrenner04/groceries-service/actions/runs/52346688375
+[final-forced]: https://github.com/cbrenner04/groceries-service/actions/runs/52348277604
+[final-activate]: https://github.com/cbrenner04/groceries-service/actions/runs/52348679208
+[final-stale-stop]: https://github.com/cbrenner04/groceries-service/actions/runs/52349085969
+[final-target-stop]: https://github.com/cbrenner04/groceries-service/actions/runs/52349292798
+[final-noninteractive]: https://github.com/cbrenner04/groceries-service/actions/runs/52349540628
 [baseline-inventory]: https://github.com/cbrenner04/groceries-service/blob/a71e1b5/ops/aws/README.md
 [local-staging]: https://github.com/cbrenner04/groceries_features#disposable-aws-staging
 
