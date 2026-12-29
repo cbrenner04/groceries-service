@@ -41,6 +41,79 @@ describe "/lists/:list_id/list_items/bulk_update", type: :request do
     list.update!(list_item_configuration_id: list_item_configuration.id)
   end
 
+  context "with another user's grocery list" do
+    let(:list_item_configuration) { list.list_item_configuration }
+    let(:source_fields) { list_item_configuration.list_item_field_configurations.index_by(&:label) }
+    let(:first_list_item_field_configuration) { source_fields.fetch("product") }
+    let(:second_list_item_field_configuration) { source_fields.fetch("quantity") }
+    let(:destination) { create(:list, :grocery_list, owner: other_user) }
+    let(:membership) { create(:users_list, user:, list: destination) }
+    let(:target_fields) { destination.list_item_configuration.list_item_field_configurations.index_by(&:label) }
+
+    before do
+      users_list
+      membership
+      item.update!(category: "Dairy")
+      first_field.update!(data: "Milk")
+      second_field.update!(data: "2")
+    end
+
+    it "includes both the current list and the matching shared list in bulk options" do
+      get list_list_items_bulk_update_path(list), params: { item_ids: }, headers: auth_params
+
+      expect(response.parsed_body["lists"].pluck("id")).to contain_exactly(list.id, destination.id)
+    end
+
+    %i[copy move].each do |operation|
+      it "uses the destination field IDs for a #{operation}" do
+        params = { item_ids: item.id, list_items: { operation => true, existing_list_id: destination.id } }
+        put list_list_items_bulk_update_path(list), params:, headers: auth_params, as: :json
+
+        expect(response).to have_http_status :no_content
+        transferred = destination.list_items.sole
+        expect(transferred.category).to eq "Dairy"
+        expect(transferred.list_item_fields.pluck(:list_item_field_configuration_id, :data)).to contain_exactly(
+          [target_fields["product"].id, "Milk"], [target_fields["quantity"].id, "2"]
+        )
+        expect(item.reload.archived_at.present?).to eq(operation == :move)
+      end
+    end
+
+    it "rejects a changed template before editing or archiving the originals" do
+      target_fields["quantity"].update!(data_type: "number")
+      updates = [{ label: "product", data: "Butter", item_ids: [item.id] }]
+      options = { move: true, existing_list_id: destination.id, update_current_items: true, fields_to_update: updates }
+      params = { item_ids:, list_items: options }
+      put list_list_items_bulk_update_path(list), params:, headers: auth_params, as: :json
+
+      expect(response).to have_http_status :unprocessable_content
+      expect(destination.list_items).to be_empty
+      expect(first_field.reload.data).to eq "Milk"
+      expect(item.reload.archived_at).to be_nil
+    end
+
+    it "rejects a read-only target even when its structure matches" do
+      membership.update!(permissions: "read")
+      params = { item_ids:, list_items: { copy: true, existing_list_id: destination.id } }
+      put list_list_items_bulk_update_path(list), params:, headers: auth_params, as: :json
+
+      expect(response).to have_http_status :unprocessable_content
+      expect(destination.list_items).to be_empty
+    end
+
+    it "rolls back the move if a stored value has no destination field" do
+      retired = create(:list_item_field_configuration, list_item_configuration:, archived_at: Time.current)
+      create(:list_item_field, user:, list_item: other_item, list_item_field_configuration: retired)
+      params = { item_ids:, list_items: { move: true, existing_list_id: destination.id } }
+      put list_list_items_bulk_update_path(list), params:, headers: auth_params, as: :json
+
+      expect(response).to have_http_status :unprocessable_content
+      expect(destination.list_items).to be_empty
+      expect(item.reload.archived_at).to be_nil
+      expect(other_item.reload.archived_at).to be_nil
+    end
+  end
+
   describe "GET /" do
     describe "with read access" do
       before { users_list.update!(permissions: "read") }
@@ -420,7 +493,7 @@ describe "/lists/:list_id/list_items/bulk_update", type: :request do
 
             describe "when existing list is requested" do
               it "does not create list, creates new items, and archives current items" do
-                other_list = create(:list, owner: user)
+                other_list = create(:list, owner: user, list_item_configuration_id: list_item_configuration.id)
                 create(:users_list, user: user, list: other_list)
 
                 expect(item.archived_at).to be_nil
@@ -559,7 +632,7 @@ describe "/lists/:list_id/list_items/bulk_update", type: :request do
 
             describe "when existing list is requested" do
               it "does not create list or archive items, creates new items" do
-                other_list = create(:list, owner: user)
+                other_list = create(:list, owner: user, list_item_configuration_id: list_item_configuration.id)
                 create(:users_list, user: user, list: other_list)
 
                 expect(item.archived_at).to be_nil

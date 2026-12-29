@@ -34,6 +34,41 @@ describe "/lists", type: :request do
   end
 
   describe "GET /:id" do
+    context "with shared transfer destinations" do
+      let(:user) { create(:user) }
+      let(:list) { create(:list, :grocery_list, owner: user) }
+      let(:shared) { create(:list, :grocery_list) }
+      let(:template) { shared.list_item_configuration }
+
+      before do
+        create(:users_list, user:, list:)
+        create(:users_list, user:, list: shared)
+      end
+
+      it "offers writable lists with equivalent active fields even when template names and IDs differ" do
+        template.update!(name: "Weekly shopping")
+        create(:list_item_field_configuration, list_item_configuration: template, archived_at: Time.current)
+        create(:users_list, user:, list: create(:list, :grocery_list), permissions: "read")
+        create(:users_list, user:, list: create(:list, :grocery_list), has_accepted: nil)
+        create(:users_list, user:, list: create(:list, :book_list))
+
+        get list_path(list), headers: auth_params
+
+        expect(response.parsed_body["lists_to_update"].pluck("id")).to eq [shared.id]
+      end
+
+      [{ label: "units" }, { data_type: "number" }, { position: 3 }, { primary: true },
+       { archived_at: Time.current }].each do |change|
+        it "excludes a template with a different quantity field (#{change.keys.first})" do
+          template.list_item_field_configurations.find_by!(label: "quantity").update!(change)
+
+          get list_path(list), headers: auth_params
+
+          expect(response.parsed_body["lists_to_update"]).to be_empty
+        end
+      end
+    end
+
     describe "when list does not exist" do
       it "responds with 404" do
         get list_path("foobar"), headers: auth_params

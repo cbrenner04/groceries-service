@@ -23,10 +23,12 @@ class BulkUpdateService
   end
 
   def execute
-    validate_operation_params
-    update_current_items if should_update_current_items?
-    create_new_items if should_create_new_items?
-    archive_original_items if should_archive_items?
+    ListItem.transaction do
+      validate_operation_params
+      update_current_items if should_update_current_items?
+      create_new_items if should_create_new_items?
+      archive_original_items if should_archive_items?
+    end
   end
 
   def items
@@ -38,9 +40,18 @@ class BulkUpdateService
   def validate_operation_params
     return unless copy_or_move_requested?
 
-    return if new_list_name? || existing_list_id?
+    return if new_list_name?
 
-    raise ArgumentError, "Either new_list_name or existing_list_id must be provided when copying or moving items"
+    unless existing_list_id?
+      raise ArgumentError, "Either new_list_name or existing_list_id must be provided when copying or moving items"
+    end
+
+    existing_target_list
+  end
+
+  def existing_target_list
+    @existing_target_list ||= lists.find { |candidate| candidate.id == existing_list_id } ||
+                              raise(ArgumentError, "Choose a writable list with a compatible template")
   end
 
   def update_current_items
@@ -60,14 +71,14 @@ class BulkUpdateService
     field_config = list_item_field_configuration_for(field_update[:label])
     return unless field_config
 
-    ListItem.where(id: update_item_ids(field_update)).find_each do |item|
+    list.list_items.where(id: update_item_ids(field_update)).find_each do |item|
       upsert_item_field(item, field_config, field_update[:data])
     end
   end
 
   def apply_category_update(field_update)
     value = field_update[:data].presence
-    ListItem.where(id: update_item_ids(field_update)).find_each { |item| item.update!(category: value) }
+    list.list_items.where(id: update_item_ids(field_update)).find_each { |item| item.update!(category: value) }
   end
 
   def list_item_field_configuration_for(label)
@@ -102,37 +113,37 @@ class BulkUpdateService
   def create_new_item_with_fields(item_data, target_list_id)
     new_item = ListItem.create!(list_id: target_list_id, user: @current_user, category: item_data[:category])
 
-    fields = item_data[:fields] || []
-
-    fields.each do |field_data|
-      field_config_id = field_data[:list_item_field_configuration_id]
-      field_config = ListItemFieldConfiguration.find(field_config_id)
+    item_data[:fields].each do |field_data|
       data = determine_field_data(field_data, fields_to_update)
-
-      # Only create the field if data is present (not nil or blank)
       next if data.blank?
 
       new_item.list_item_fields.create!(
         data: data,
         user: @current_user,
-        list_item_field_configuration: field_config
+        list_item_field_configuration_id: target_field_id(field_data)
       )
     end
+  end
+
+  def target_field_id(field)
+    if new_list_name? || existing_target_list.list_item_configuration_id == list.list_item_configuration_id
+      return field[:list_item_field_configuration_id]
+    end
+
+    @target_field_ids ||= existing_target_list.list_item_configuration.list_item_field_configurations
+                                              .not_archived.pluck(:label, :id).to_h
+    @target_field_ids.fetch(field[:label]) { raise ArgumentError, "A stored field has no matching destination field" }
   end
 
   def determine_field_data(field_data, fields_to_update)
     original_data = field_data[:data]
     return original_data if fields_to_update.blank?
 
-    # Find the field configuration to get the label
-    field_config_id = field_data[:list_item_field_configuration_id]
-    field_config = ListItemFieldConfiguration.find(field_config_id)
-
     # Look for a matching update by label and check if this item is in the item_ids
     list_item_id = field_data[:list_item_id].to_s
     matching_update = fields_to_update.find do |update|
       update_item_ids = Array(update[:item_ids]).map(&:to_s)
-      update[:label] == field_config.label && update_item_ids.include?(list_item_id)
+      update[:label] == field_data[:label] && update_item_ids.include?(list_item_id)
     end
 
     # If there's a matching update, use its data
@@ -147,7 +158,7 @@ class BulkUpdateService
     if new_list_name?
       create_new_list
     else
-      existing_list_id
+      existing_target_list.id
     end
   end
 
@@ -169,7 +180,7 @@ class BulkUpdateService
 
   def fetch_items
     item_ids = item_ids_order
-    items_relation = ListItem.where(id: item_ids)
+    items_relation = list.list_items.where(id: item_ids)
 
     # Load items to verify they all exist
     loaded_items = items_relation.to_a
@@ -279,8 +290,7 @@ class BulkUpdateService
   end
 
   def lists
-    list_item_config_id = list.list_item_configuration_id
-    @current_user.write_lists.filter { |l| l.list_item_configuration_id == list_item_config_id }
+    ListsService.compatible_write_lists(list, @current_user)
   end
 
   def normalize_params(params)
