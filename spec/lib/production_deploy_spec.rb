@@ -14,6 +14,10 @@ RSpec.describe ProductionDeploy do
   let(:dispatches) { [] }
   let(:hosts) { [] }
   let(:runs) { [] }
+  let(:lookup_command) do
+    path = "repos/cbrenner04/groceries-service/actions/runs/456?exclude_pull_requests=true"
+    ["gh", "api", "--hostname", "github.com", path, "--include", "--silent"]
+  end
   let(:connections) { [{ name: "staging-connection-123-2", expired: false }] }
   let(:attempt) do
     { id: 123, run_attempt: 2, path: ".github/workflows/run-staging.yml", head_branch: "main",
@@ -27,7 +31,7 @@ RSpec.describe ProductionDeploy do
   end
 
   before do
-    allow(cli).to receive(:system).and_return(true)
+    allow(Kernel).to receive(:system).and_return(true)
     allow(Open3).to receive(:capture3) do |*args, stdin_data:|
       result = case args.first(2)
                when %w[gh auth] then ""
@@ -37,6 +41,11 @@ RSpec.describe ProductionDeploy do
                end
       [result, "", instance_double(Process::Status, success?: true)]
     end
+    allow(Open3).to receive(:capture3).with(*lookup_command).and_return(lookup_response(200))
+  end
+
+  def lookup_response(code)
+    ["HTTP/2.0 #{code}\r\n", "", instance_double(Process::Status, success?: code == 200)]
   end
 
   def api_response(args, input)
@@ -76,7 +85,7 @@ RSpec.describe ProductionDeploy do
     expect(console.string).to include("PRODUCTION", "123-2", "a" * 40, "789", "b" * 64, "actions/runs/456")
     inputs = { "target" => "production", "staging_run_id" => "123-2", "confirm_local_e2e_passed" => "true" }
     expect(dispatches).to eq([{ "ref" => "main", "inputs" => inputs }])
-    expect(cli).to have_received(:system).with("gh", "run", "watch", "456", any_args)
+    expect(Kernel).to have_received(:system).with("gh", "run", "watch", "456", any_args)
   end
 
   %w[queued in_progress waiting].each do |status|
@@ -173,10 +182,22 @@ RSpec.describe ProductionDeploy do
     expect(dispatches).to be_empty
   end
 
-  it "does not report success or retry if the watch fails" do
-    allow(cli).to receive(:system).and_return(false)
+  it "recovers from an initial lookup 404 without another confirmation or production dispatch" do
+    allow(Kernel).to receive(:sleep)
+    allow(Open3).to receive(:capture3).with(*lookup_command).and_return(lookup_response(404), lookup_response(200))
+    deploy.run
+
+    expect(dispatches.size).to eq(1)
+    expect(Open3).to have_received(:capture3).with(*lookup_command).twice
+    expect(Kernel).to have_received(:system).with("gh", "run", "watch", "456", any_args).once
+    expect(console.string).to include("Production deployment completed")
+  end
+
+  it "does not report success or retry if the workflow fails" do
+    allow(Kernel).to receive(:system).and_return(false)
     expect { deploy.run }.to raise_error(Staging::Error, %r{actions/runs/456})
     expect(dispatches.size).to eq(1)
+    expect(Kernel).to have_received(:system).once
     expect(console.string).not_to include("completed")
   end
 end
