@@ -6,6 +6,7 @@ require "open3"
 class Staging::RunWatcher
   def initialize(id, output)
     @url = "#{Staging::CLI::RUNS_URL}/#{id}"
+    @endpoint = "repos/#{Staging::CLI::REPOSITORY}/actions/runs/#{id}?exclude_pull_requests=true"
     @command = ["gh", "run", "watch", id.to_s, "--repo", "github.com/#{Staging::CLI::REPOSITORY}",
                 "--exit-status", "--compact"]
     @output = output
@@ -13,31 +14,31 @@ class Staging::RunWatcher
 
   def watch
     @output.puts "Watching #{@url}"
-    delays = [2, 4, 8]
-    loop do
-      result = watch_once
-      return if result == :success
-      break unless result == :not_found && delays.any?
-
-      delay = delays.shift
-      @output.puts "Run not yet visible. Retrying the same watch in #{delay}s."
-      Kernel.sleep(delay)
-    end
+    wait_for_run
+    @output.flush
+    return if Kernel.system(*@command)
 
     raise Staging::Error, "Could not confirm success. Check #{@url} before retrying."
   end
 
   private
 
-  def watch_once
-    Open3.popen2e(*@command) do |input, stream, process|
-      input.close
-      first = stream.gets
-      @output.write(first) if first
-      stream.each_line { |line| @output.write(line) }
-      next :success if process.value.success?
+  def wait_for_run
+    delays = [2, 4, 8]
+    until visible?
+      delay = delays.shift
+      raise Staging::Error, "Run still not visible. Check #{@url} before retrying." unless delay
 
-      first&.start_with?("failed to get run: HTTP 404:") ? :not_found : :failed
+      @output.puts "Run not yet visible. Checking again in #{delay}s."
+      Kernel.sleep(delay)
     end
+  end
+
+  def visible?
+    headers, _, status = Open3.capture3("gh", "api", "--hostname", "github.com", @endpoint, "--include", "--silent")
+    return true if status.success?
+    return false if headers.match?(%r{\AHTTP/\S+ 404\b})
+
+    raise Staging::Error, "Could not look up the dispatched run. Check #{@url} before retrying."
   end
 end
