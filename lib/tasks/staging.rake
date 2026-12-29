@@ -10,7 +10,8 @@ namespace :staging do
     down: "Stop the current disposable staging run and wait for cleanup"
   }.each do |action, description|
     desc description
-    task action => :environment do
+    # rubocop:disable-next Rails/RakeEnvironment -- Only the local CLI is needed.
+    task action do
       Staging.new.run(action)
     rescue Staging::Error => e
       abort e.message

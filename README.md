@@ -23,8 +23,8 @@ bundle exec rails staging:down
 - **down** stops the identified run and watches cleanup. It does nothing if no staging host is found.
 
 The host name and ownership tags supply the run ID and attempt. The tasks refuse ambiguous hosts or a competing
-staging workflow. If you interrupt a watch, the GitHub workflow continues. Check its printed link and
-`staging:status` before retrying.
+staging workflow, including a disposable rehearsal. If you interrupt a watch, the GitHub workflow continues.
+Check its printed link and `staging:status` before retrying.
 
 ### Optional inputs
 
@@ -60,7 +60,8 @@ This skips AWS discovery and requires the retained GitHub artifacts to still be 
 STAGING_RUN_ID=123456789-2 bundle exec rails production:deploy
 ```
 
-Compare the printed run ID, commit, artifact ID and SHA-256 with your test record. Type the exact
+If another production run is queued, running or waiting for approval, the command prints its link and stops.
+Otherwise compare the printed run ID, commit, artifact ID and SHA-256 with your test record. Type the exact
 confirmation shown, for example `deploy 123456789-2`, to confirm the suite passed and start deployment.
 Press Enter to cancel. This promotes the selected artifact without rebuilding from your checkout.
 

@@ -18,9 +18,10 @@ class Staging::CLI
     capture("gh", "auth", "status", "--active", "--hostname", "github.com")
   end
 
-  def active_workflow
-    runs = api("/actions/runs?event=workflow_dispatch&per_page=100").fetch("workflow_runs")
-    run = runs.find { |entry| WORKFLOWS.include?(entry.fetch("path")) && entry.fetch("status") != "completed" }
+  def active_workflow(production: false)
+    path = production ? "/actions/workflows/deploy-aws-release.yml/runs" : "/actions/runs"
+    runs = api("#{path}?event=workflow_dispatch&per_page=100").fetch("workflow_runs")
+    run = runs.find { |entry| entry.fetch("status") != "completed" && conflicts?(entry, production:) }
     "#{run.fetch('status')} #{RUNS_URL}/#{run.fetch('id')}" if run
   end
 
@@ -46,7 +47,8 @@ class Staging::CLI
   end
 
   def dispatch(workflow, inputs)
-    response = api("/actions/workflows/#{workflow}.yml/dispatches", body: { ref: default_branch, inputs: })
+    body = { ref: default_branch, inputs: inputs.transform_values(&:to_s) }
+    response = api("/actions/workflows/#{workflow}.yml/dispatches", body:)
     id = response["workflow_run_id"]
     unless id.is_a?(Integer) && id.positive?
       raise Staging::Error, "No dispatch ID returned. Check GitHub Actions before retrying."
@@ -61,6 +63,14 @@ class Staging::CLI
   end
 
   private
+
+  def conflicts?(entry, production:)
+    path = entry.fetch("path")
+    return !production && WORKFLOWS.include?(path) unless path == ".github/workflows/deploy-aws-release.yml"
+
+    rehearsal = entry["display_title"].to_s.start_with?("Deploy AWS release (disposable-rehearsal")
+    production ? !rehearsal : rehearsal
+  end
 
   def default_branch
     @default_branch ||= api("").fetch("default_branch")
@@ -77,9 +87,15 @@ class Staging::CLI
   end
 
   def read_connection(run, run_id)
+    name = "staging-connection-#{run_id}"
+    artifacts = api("/actions/runs/#{run}/artifacts?name=#{name}").fetch("artifacts")
+    unless artifacts.size == 1 && artifacts.first.values_at("name", "expired") == [name, false]
+      raise Staging::Error, "Expected one unexpired retained staging connection for #{run_id}."
+    end
+
     Dir.mktmpdir do |dir|
       capture("gh", "run", "download", run, "--repo", "github.com/#{REPOSITORY}",
-              "--name", "staging-connection-#{run_id}", "--dir", dir)
+              "--name", name, "--dir", dir)
       path = File.join(dir, "staging-connection.json")
       return JSON.parse(File.binread(path)) if File.file?(path) && !File.symlink?(path) && File.size(path) < 4096
 
@@ -109,8 +125,12 @@ class Staging::CLI
   end
 
   def capture(command, *, input: "")
-    output, _, status = Open3.capture3(command, *, stdin_data: input)
+    output, error, status = Open3.capture3(command, *, stdin_data: input)
     return output if status.success?
+
+    if command == "gh" && !input.empty? && error.include?("HTTP 422")
+      raise Staging::Error, "GitHub rejected the workflow dispatch (HTTP 422). Check the workflow inputs and ref."
+    end
 
     hint = { "gh" => "Check gh auth status and repository Actions access.",
              "aws" => "Check AWS_PROFILE and Lightsail GetInstances access in us-east-1.",

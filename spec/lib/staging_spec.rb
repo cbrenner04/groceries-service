@@ -42,17 +42,20 @@ RSpec.describe Staging do
     case path
     when "" then JSON.generate(default_branch: "main")
     when %r{\A/actions/runs\?} then JSON.generate(workflow_runs: runs)
-    when %r{/dispatches\z}
-      dispatches << [path, JSON.parse(input)]
-      instances << host if path.include?("run-staging") && env["STAGING_INTERACTIVE"] != "false"
-      JSON.generate(dispatch_response)
+    when %r{/dispatches\z} then dispatch(path, JSON.parse(input))
     end
+  end
+
+  def dispatch(path, request)
+    expect(request.fetch("inputs").values).to all(be_a(String))
+    dispatches << [path, request]
+    instances << host if path.include?("run-staging") && request.dig("inputs", "interactive") == "true"
+    JSON.generate(dispatch_response)
   end
 
   def invoke(action)
     allow(described_class).to receive(:new).and_return(staging)
     Rake.with_application do
-      Rake::Task.define_task(:environment)
       load Rails.root.join("lib/tasks/staging.rake")
       Rake::Task["staging:#{action}"].invoke
     end
@@ -61,7 +64,7 @@ RSpec.describe Staging do
   it "provisions on the default branch with local SSH and watches the exact dispatch" do
     invoke(:up)
 
-    inputs = { "ref" => "", "bundle" => "micro_3_0", "interactive" => true, "local_ssh_ipv4" => "8.8.8.8" }
+    inputs = { "ref" => "", "bundle" => "micro_3_0", "interactive" => "true", "local_ssh_ipv4" => "8.8.8.8" }
     request = { "ref" => "main", "inputs" => inputs }
     expect(dispatches).to eq([["/actions/workflows/run-staging.yml/dispatches", request]])
     expect(cli).to have_received(:system).with(
@@ -84,7 +87,7 @@ RSpec.describe Staging do
     env["STAGING_INTERACTIVE"] = "false"
     staging.run(:up)
 
-    expect(dispatches.first.last["inputs"]).to include("interactive" => false, "local_ssh_ipv4" => "")
+    expect(dispatches.first.last["inputs"]).to include("interactive" => "false", "local_ssh_ipv4" => "")
     expect(console.string).to include("cleaned up")
     expect(console.string).not_to include(described_class::FRONTEND)
   end
@@ -102,6 +105,15 @@ RSpec.describe Staging do
     instances << host
     staging.run(:up)
     expect(console.string).to include("Keeping existing deployment", "123-2")
+    expect(dispatches).to be_empty
+  end
+
+  it "blocks staging changes during a disposable rehearsal and ignores production runs" do
+    runs << { path: ".github/workflows/deploy-aws-release.yml", id: 111, status: "waiting",
+              display_title: "Deploy AWS release (production · 123-2)" }
+    runs << { path: ".github/workflows/deploy-aws-release.yml", id: 222, status: "in_progress",
+              display_title: "Deploy AWS release (disposable-rehearsal · 123-2)" }
+    expect { staging.run(:down) }.to raise_error(Staging::Error, %r{actions/runs/222})
     expect(dispatches).to be_empty
   end
 
@@ -180,6 +192,16 @@ RSpec.describe Staging do
   it "explains missing commands" do
     allow(Open3).to receive(:capture3).and_raise(Errno::ENOENT)
     expect { staging.run(:up) }.to raise_error(Staging::Error, /Install gh/)
+  end
+
+  it "distinguishes rejected inputs from authentication errors without echoing command output" do
+    failure = instance_double(Process::Status, success?: false)
+    allow(Open3).to receive(:capture3).with("gh", "api", any_args, stdin_data: /"inputs"/)
+                                      .and_return(["", "sensitive (HTTP 422)", failure])
+    expect { staging.run(:up) }.to raise_error(Staging::Error, /HTTP 422.*inputs/) do |error|
+      expect(error.message).not_to include("sensitive")
+    end
+    expect(cli).not_to have_received(:system)
   end
 
   it "does not guess the run ID when GitHub omits it" do

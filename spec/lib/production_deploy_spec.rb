@@ -13,6 +13,8 @@ RSpec.describe ProductionDeploy do
   let(:cli) { Staging::CLI.new(console) }
   let(:dispatches) { [] }
   let(:hosts) { [] }
+  let(:runs) { [] }
+  let(:connections) { [{ name: "staging-connection-123-2", expired: false }] }
   let(:attempt) do
     { id: 123, run_attempt: 2, path: ".github/workflows/run-staging.yml", head_branch: "main",
       event: "workflow_dispatch", status: "completed", conclusion: "success" }
@@ -41,10 +43,14 @@ RSpec.describe ProductionDeploy do
     path = args.fetch(4).delete_prefix("repos/cbrenner04/groceries-service")
     case path
     when "" then { default_branch: "main" }
+    when %r{\A/actions/workflows/deploy-aws-release\.yml/runs\?} then { workflow_runs: runs }
     when "/actions/runs/123/attempts/2" then attempt
+    when "/actions/runs/123/artifacts?name=staging-connection-123-2" then { artifacts: connections }
     when "/actions/artifacts/789" then artifact
     when "/actions/workflows/deploy-aws-release.yml/dispatches"
-      dispatches << JSON.parse(input)
+      request = JSON.parse(input)
+      expect(request.fetch("inputs").values).to all(be_a(String))
+      dispatches << request
       { workflow_run_id: 456 }
     end
   end
@@ -58,7 +64,6 @@ RSpec.describe ProductionDeploy do
   def invoke
     allow(described_class).to receive(:new).and_return(deploy)
     Rake.with_application do
-      Rake::Task.define_task(:environment)
       load Rails.root.join("lib/tasks/production.rake")
       Rake::Task["production:deploy"].invoke
     end
@@ -69,9 +74,41 @@ RSpec.describe ProductionDeploy do
 
     expect(Open3).not_to have_received(:capture3).with("aws", any_args)
     expect(console.string).to include("PRODUCTION", "123-2", "a" * 40, "789", "b" * 64, "actions/runs/456")
-    inputs = { "target" => "production", "staging_run_id" => "123-2", "confirm_local_e2e_passed" => true }
+    inputs = { "target" => "production", "staging_run_id" => "123-2", "confirm_local_e2e_passed" => "true" }
     expect(dispatches).to eq([{ "ref" => "main", "inputs" => inputs }])
     expect(cli).to have_received(:system).with("gh", "run", "watch", "456", any_args)
+  end
+
+  %w[queued in_progress waiting].each do |status|
+    it "links to a #{status} production deployment before prompting" do
+      runs << { path: ".github/workflows/deploy-aws-release.yml", id: 888, status: }
+      expect { deploy.run }.to raise_error(Staging::Error, %r{#{status} .*actions/runs/888})
+      expect(console.string).to be_empty
+      expect(dispatches).to be_empty
+    end
+  end
+
+  it "flushes the prompt and rechecks production after the operator confirms" do
+    runs << { path: ".github/workflows/deploy-aws-release.yml", id: 888, status: "completed" }
+    allow(console).to receive(:flush).and_call_original
+    allow(input).to receive(:gets) do
+      expect(console).to have_received(:flush)
+      runs << { path: ".github/workflows/deploy-aws-release.yml", id: 999, status: "waiting" }
+      "deploy 123-2\n"
+    end
+    expect { deploy.run }.to raise_error(Staging::Error, %r{actions/runs/999})
+    expect(dispatches).to be_empty
+  end
+
+  it "checks for a single unexpired connection before attempting any download" do
+    connections.first[:expired] = true
+    expect { deploy.run }.to raise_error(Staging::Error, /unexpired retained staging connection for 123-2/)
+    connections << { name: "staging-connection-123-2", expired: false }
+    expect { deploy.run }.to raise_error(Staging::Error, /retained staging connection/)
+    connections.clear
+    expect { deploy.run }.to raise_error(Staging::Error, /retained staging connection/)
+    expect(Open3).not_to have_received(:capture3).with("gh", "run", "download", any_args)
+    expect(dispatches).to be_empty
   end
 
   it "discovers the owned staging attempt if no run ID is supplied" do
