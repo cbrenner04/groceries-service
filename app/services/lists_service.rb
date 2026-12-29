@@ -92,7 +92,34 @@ class ListsService
       item.attributes.merge(fields: build_fields_response(item.list_item_fields))
     end
 
+    def compatible_write_lists(list, user)
+      candidates = user.write_lists
+      source_id = list.list_item_configuration_id
+      return candidates.select { |candidate| candidate.list_item_configuration_id.nil? } if source_id.nil?
+
+      structures = field_structures(candidates.filter_map(&:list_item_configuration_id) | [source_id])
+      source = structures[source_id]
+
+      candidates.select do |candidate|
+        target_id = candidate.list_item_configuration_id
+        target_id == source_id || (source.present? && structures[target_id] == source)
+      end
+    end
+
     private
+
+    def lists_to_update(list, user)
+      compatible_write_lists(list, user).reject { |candidate| candidate.id == list.id }
+    end
+
+    def field_structures(configuration_ids)
+      fields = ListItemFieldConfiguration.not_archived.where(list_item_configuration_id: configuration_ids)
+      fields.pluck(:list_item_configuration_id, :label, :data_type, :position, :primary)
+            .each_with_object({}) do |(id, label, type, position, primary), structures|
+        structures[id] ||= {}
+        structures[id][label] = [type, position, primary]
+      end
+    end
 
     def fetch_items_with_fields(list, additional_scope)
       list.list_items
@@ -112,12 +139,6 @@ class ListsService
         )
       end
       all_fields.sort_by { |field| field[:position] }
-    end
-
-    def lists_to_update(list, user)
-      user.write_lists.filter do |l_list|
-        l_list.list_item_configuration_id == list.list_item_configuration_id && l_list.id != list.id
-      end
     end
   end
 end
