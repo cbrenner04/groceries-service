@@ -15,6 +15,9 @@ RSpec.describe Staging do
   let(:instances) { [] }
   let(:dispatch_response) { { workflow_run_id: 123 } }
   let(:success) { instance_double(Process::Status, success?: true) }
+  let(:watch_results) { [] }
+  let(:delays) { [] }
+  let(:not_found) { "failed to get run: HTTP 404: Not Found (https://api.github.com/repos/example/actions/runs/123)" }
   let(:expiry) { 1.day.from_now.utc.iso8601 }
   let(:host) do
     { "name" => "groceries-staging-123-2", "state" => { "name" => "running" },
@@ -24,7 +27,12 @@ RSpec.describe Staging do
   end
 
   before do
-    allow(cli).to receive(:system).and_return(true)
+    allow(Kernel).to receive(:sleep) { |seconds| delays << seconds }
+    allow(Open3).to receive(:popen2e) do |*_, &block|
+      message, passed = watch_results.shift || ["", true]
+      status = instance_double(Process::Status, success?: passed)
+      block.call(StringIO.new, StringIO.new(message), instance_double(Thread, value: status))
+    end
     allow(Open3).to receive(:capture3) do |*args, stdin_data:|
       result = case args.first
                when "gh" then github_response(args, stdin_data)
@@ -67,7 +75,7 @@ RSpec.describe Staging do
     inputs = { "ref" => "", "bundle" => "micro_3_0", "interactive" => "true", "local_ssh_ipv4" => "8.8.8.8" }
     request = { "ref" => "main", "inputs" => inputs }
     expect(dispatches).to eq([["/actions/workflows/run-staging.yml/dispatches", request]])
-    expect(cli).to have_received(:system).with(
+    expect(Open3).to have_received(:popen2e).with(
       "gh", "run", "watch", "123", "--repo", "github.com/cbrenner04/groceries-service", "--exit-status", "--compact"
     )
     expect(console.string).to include("123-2", expiry, "https://staging.groceries-app.com")
@@ -135,7 +143,7 @@ RSpec.describe Staging do
     invoke(:down)
 
     expect(dispatches.first.last["inputs"]).to eq("action" => "stop", "run_id" => "123-2")
-    expect(cli).to have_received(:system).with("gh", "run", "watch", "789", any_args)
+    expect(Open3).to have_received(:popen2e).with("gh", "run", "watch", "789", any_args)
     expect(console.string).to include("Stopped staging 123-2")
   end
 
@@ -201,19 +209,48 @@ RSpec.describe Staging do
     expect { staging.run(:up) }.to raise_error(Staging::Error, /HTTP 422.*inputs/) do |error|
       expect(error.message).not_to include("sensitive")
     end
-    expect(cli).not_to have_received(:system)
+    expect(Open3).not_to have_received(:popen2e)
   end
 
   it "does not guess the run ID when GitHub omits it" do
     dispatch_response.clear
     expect { staging.run(:up) }.to raise_error(Staging::Error, /No dispatch ID/)
-    expect(cli).not_to have_received(:system)
+    expect(Open3).not_to have_received(:popen2e)
   end
 
   it "does not report success when the watch fails" do
-    allow(cli).to receive(:system).and_return(false)
+    watch_results << ["failed to get run: HTTP 403: Forbidden", false]
     expect { staging.run(:up) }.to raise_error(Staging::Error, %r{actions/runs/123})
+    expect(Open3).to have_received(:popen2e).once
+    expect(delays).to be_empty
     expect(console.string).not_to include(described_class::FRONTEND)
+  end
+
+  it "retries only the watcher until the dispatched run becomes visible" do
+    watch_results.push([not_found, false], [not_found, false], ["Provisioning\nReady\n", true])
+    staging.run(:up)
+
+    expect(dispatches.size).to eq(1)
+    expect(Open3).to have_received(:popen2e).with("gh", "run", "watch", "123", any_args).exactly(3).times
+    expect(delays).to eq([2, 4])
+    expect(console.string).to include("Provisioning\nReady", described_class::FRONTEND)
+  end
+
+  it "stops after three retries and links to the original run on persistent 404s" do
+    4.times { watch_results << [not_found, false] }
+    expect { staging.run(:up) }.to raise_error(Staging::Error, %r{actions/runs/123})
+
+    expect(dispatches.size).to eq(1)
+    expect(Open3).to have_received(:popen2e).exactly(4).times
+    expect(delays).to eq([2, 4, 8])
+    expect(console.string).not_to include(described_class::FRONTEND)
+  end
+
+  it "does not restart a watch that has already reported progress" do
+    watch_results << ["Provisioning\n#{not_found}\n", false]
+    expect { staging.run(:up) }.to raise_error(Staging::Error, %r{actions/runs/123})
+    expect(Open3).to have_received(:popen2e).once
+    expect(delays).to be_empty
   end
 
   it "checks that the retained host belongs to the dispatched workflow" do

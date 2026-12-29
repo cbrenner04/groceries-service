@@ -3,6 +3,7 @@
 require "json"
 require "open3"
 require "tmpdir"
+require_relative "run_watcher"
 
 # External commands used by the local staging and production tasks.
 class Staging::CLI
@@ -54,11 +55,7 @@ class Staging::CLI
       raise Staging::Error, "No dispatch ID returned. Check GitHub Actions before retrying."
     end
 
-    @output.puts "Watching #{RUNS_URL}/#{id}"
-    unless system("gh", "run", "watch", id.to_s, "--repo", "github.com/#{REPOSITORY}", "--exit-status", "--compact")
-      raise Staging::Error, "Could not confirm success. Check #{RUNS_URL}/#{id} before retrying."
-    end
-
+    Staging::RunWatcher.new(id, @output).watch
     id
   end
 

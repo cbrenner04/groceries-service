@@ -27,7 +27,7 @@ RSpec.describe ProductionDeploy do
   end
 
   before do
-    allow(cli).to receive(:system).and_return(true)
+    allow(Open3).to receive(:popen2e).and_yield(*watch_result("", true))
     allow(Open3).to receive(:capture3) do |*args, stdin_data:|
       result = case args.first(2)
                when %w[gh auth] then ""
@@ -37,6 +37,11 @@ RSpec.describe ProductionDeploy do
                end
       [result, "", instance_double(Process::Status, success?: true)]
     end
+  end
+
+  def watch_result(message, passed)
+    status = instance_double(Process::Status, success?: passed)
+    [StringIO.new, StringIO.new(message), instance_double(Thread, value: status)]
   end
 
   def api_response(args, input)
@@ -76,7 +81,7 @@ RSpec.describe ProductionDeploy do
     expect(console.string).to include("PRODUCTION", "123-2", "a" * 40, "789", "b" * 64, "actions/runs/456")
     inputs = { "target" => "production", "staging_run_id" => "123-2", "confirm_local_e2e_passed" => "true" }
     expect(dispatches).to eq([{ "ref" => "main", "inputs" => inputs }])
-    expect(cli).to have_received(:system).with("gh", "run", "watch", "456", any_args)
+    expect(Open3).to have_received(:popen2e).with("gh", "run", "watch", "456", any_args)
   end
 
   %w[queued in_progress waiting].each do |status|
@@ -173,10 +178,22 @@ RSpec.describe ProductionDeploy do
     expect(dispatches).to be_empty
   end
 
-  it "does not report success or retry if the watch fails" do
-    allow(cli).to receive(:system).and_return(false)
+  it "recovers from an initial lookup 404 without another confirmation or production dispatch" do
+    allow(Kernel).to receive(:sleep)
+    results = [watch_result("failed to get run: HTTP 404: Not Found", false), watch_result("Deployed", true)]
+    allow(Open3).to receive(:popen2e) { |*_, &block| block.call(*results.shift) }
+    deploy.run
+
+    expect(dispatches.size).to eq(1)
+    expect(Open3).to have_received(:popen2e).with("gh", "run", "watch", "456", any_args).twice
+    expect(console.string).to include("Production deployment completed")
+  end
+
+  it "does not report success or retry if the workflow fails" do
+    allow(Open3).to receive(:popen2e).and_yield(*watch_result("Deployment failed", false))
     expect { deploy.run }.to raise_error(Staging::Error, %r{actions/runs/456})
     expect(dispatches.size).to eq(1)
+    expect(Open3).to have_received(:popen2e).once
     expect(console.string).not_to include("completed")
   end
 end
