@@ -29,6 +29,13 @@ class Staging
     @cli = cli
   end
 
+  def active_run_id
+    host = discover
+    return host.run_id if host&.active?
+
+    raise Error, "No active staging host. Set STAGING_RUN_ID to the tested run and attempt, e.g. 123456789-1."
+  end
+
   def run(action)
     @cli.authenticate
     workflow = @cli.active_workflow

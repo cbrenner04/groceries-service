@@ -2,8 +2,9 @@
 
 require "json"
 require "open3"
+require "tmpdir"
 
-# External commands used by the local staging tasks.
+# External commands used by the local staging and production tasks.
 class Staging::CLI
   REPOSITORY = "cbrenner04/groceries-service"
   RUNS_URL = "https://github.com/#{REPOSITORY}/actions/runs".freeze
@@ -32,9 +33,20 @@ class Staging::CLI
     capture("curl", "-4fsS", "--max-time", "10", "https://checkip.amazonaws.com").strip
   end
 
+  def staging_release(run_id)
+    unless Staging::RUN_ID.match?(run_id)
+      raise Staging::Error, "Expected STAGING_RUN_ID in run-attempt form, e.g. 123456789-1."
+    end
+
+    run, attempt = run_id.split("-")
+    verify_attempt(run, attempt)
+    connection = read_connection(run, run_id)
+    verify_release(connection, run_id)
+    connection
+  end
+
   def dispatch(workflow, inputs)
-    branch = api("").fetch("default_branch")
-    response = api("/actions/workflows/#{workflow}.yml/dispatches", body: { ref: branch, inputs: })
+    response = api("/actions/workflows/#{workflow}.yml/dispatches", body: { ref: default_branch, inputs: })
     id = response["workflow_run_id"]
     unless id.is_a?(Integer) && id.positive?
       raise Staging::Error, "No dispatch ID returned. Check GitHub Actions before retrying."
@@ -49,6 +61,46 @@ class Staging::CLI
   end
 
   private
+
+  def default_branch
+    @default_branch ||= api("").fetch("default_branch")
+  end
+
+  def verify_attempt(run, attempt)
+    metadata = api("/actions/runs/#{run}/attempts/#{attempt}")
+    fields = %w[id run_attempt path head_branch event status conclusion]
+    expected = [run.to_i, attempt.to_i, ".github/workflows/run-staging.yml", default_branch,
+                "workflow_dispatch", "completed", "success"]
+    return if metadata.values_at(*fields) == expected
+
+    raise Staging::Error, "Expected a successful Run AWS staging attempt on #{default_branch}."
+  end
+
+  def read_connection(run, run_id)
+    Dir.mktmpdir do |dir|
+      capture("gh", "run", "download", run, "--repo", "github.com/#{REPOSITORY}",
+              "--name", "staging-connection-#{run_id}", "--dir", dir)
+      path = File.join(dir, "staging-connection.json")
+      return JSON.parse(File.binread(path)) if File.file?(path) && !File.symlink?(path) && File.size(path) < 4096
+
+      raise Staging::Error, "Expected a retained staging connection for #{run_id}."
+    end
+  end
+
+  def verify_release(connection, run_id)
+    commit, id, sha = connection.values_at("service_commit", "release_artifact_id", "release_sha256")
+    unless connection["run_id"] == run_id && /\A[0-9a-f]{40}\z/.match?(commit) &&
+           /\A[1-9]\d*\z/.match?(id) && /\A[0-9a-f]{64}\z/.match?(sha)
+      raise Staging::Error, "Invalid release identity for #{run_id}."
+    end
+
+    run, attempt = run_id.split("-")
+    artifact = api("/actions/artifacts/#{id}")
+    expected = [id.to_i, "groceries-service-#{commit}-#{attempt}", false]
+    return if artifact.values_at("id", "name", "expired") == expected && artifact.dig("workflow_run", "id") == run.to_i
+
+    raise Staging::Error, "Release artifact expired or does not match #{run_id}."
+  end
 
   def api(path, body: nil)
     args = ["gh", "api", "--hostname", "github.com", "repos/#{REPOSITORY}#{path}"]

@@ -43,3 +43,27 @@ STAGING_RUN_ID=123456789-2 bundle exec rails staging:down
 ```
 
 See the [AWS automation runbook](ops/aws/README.md) for workflow details and recovery steps.
+
+## Deploy a tested release to AWS production
+
+After the full local E2E suite passes against staging, run this from the service root.
+
+```bash
+bundle exec rails production:deploy
+```
+
+The task discovers the live staging run using the same Lightsail access as `staging:status`.
+If staging has already been stopped, supply the exact tested run and attempt from your E2E output.
+This skips AWS discovery and requires the retained GitHub artifacts to still be available.
+
+```bash
+STAGING_RUN_ID=123456789-2 bundle exec rails production:deploy
+```
+
+Compare the printed run ID, commit, artifact ID and SHA-256 with your test record. Type the exact
+confirmation shown, for example `deploy 123456789-2`, to confirm the suite passed and start deployment.
+Press Enter to cancel. This promotes the selected artifact without rebuilding from your checkout.
+
+The task watches [Deploy AWS release](.github/workflows/deploy-aws-release.yml) on the default branch.
+Follow the printed GitHub link for any required production approval. Before approving, compare the
+workflow's selected release summary with the same test record. If the watch stops, check that run before retrying.
