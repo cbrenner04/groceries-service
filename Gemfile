@@ -34,7 +34,7 @@ end
 group :development, :test do
   gem "brakeman", "~> 8.0"
   gem "bundler-audit", "~> 0.9.0"
-  gem "byebug", platforms: %i[mri mingw x64_mingw]
+  gem "byebug", platforms: %i[mri windows]
   gem "database_cleaner", "~> 2.0", ">= 2.0.1"
   gem "factory_bot_rails", "~> 6.3", ">= 6.3.0"
   gem "rspec-rails", "~> 8.0", ">= 8.0.1"
@@ -54,4 +54,4 @@ group :development do
 end
 
 # Windows does not include zoneinfo files, so bundle the tzinfo-data gem
-gem "tzinfo", "~> 2.0", ">= 2.0.2", platforms: %i[mingw mswin x64_mingw jruby]
+gem "tzinfo", "~> 2.0", ">= 2.0.2", platforms: %i[windows jruby]
