@@ -126,12 +126,14 @@ class BulkUpdateService
   end
 
   def target_field_id(field)
-    if new_list_name? || existing_target_list.list_item_configuration_id == list.list_item_configuration_id
-      return field[:list_item_field_configuration_id]
-    end
+    return field[:list_item_field_configuration_id] if new_list_name?
 
-    @target_field_ids ||= existing_target_list.list_item_configuration.list_item_field_configurations
-                                              .not_archived.pluck(:label, :id).to_h
+    target_id = existing_target_list.list_item_configuration_id
+    return field[:list_item_field_configuration_id] if target_id == list.list_item_configuration_id
+
+    @target_field_ids ||= ListItemFieldConfiguration.not_archived
+                                                    .where(list_item_configuration_id: target_id)
+                                                    .pluck(:label, :id).to_h
     @target_field_ids.fetch(field[:label]) { raise ArgumentError, "A stored field has no matching destination field" }
   end
 

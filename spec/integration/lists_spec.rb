@@ -57,6 +57,25 @@ describe "/lists", type: :request do
         expect(response.parsed_body["lists_to_update"].pluck("id")).to eq [shared.id]
       end
 
+      it "only offers other lists without a template for a legacy list" do
+        list.update!(list_item_configuration_id: nil)
+        shared.update!(list_item_configuration_id: nil)
+        create(:users_list, user:, list: create(:list, :grocery_list))
+
+        get list_path(list), headers: auth_params
+
+        expect(response.parsed_body["lists_to_update"].pluck("id")).to eq [shared.id]
+      end
+
+      it "does not match distinct templates without active fields" do
+        list.list_item_configuration.list_item_field_configurations.each(&:archive)
+        template.list_item_field_configurations.each(&:archive)
+
+        get list_path(list), headers: auth_params
+
+        expect(response.parsed_body["lists_to_update"]).to be_empty
+      end
+
       [{ label: "units" }, { data_type: "number" }, { position: 3 }, { primary: true },
        { archived_at: Time.current }].each do |change|
         it "excludes a template with a different quantity field (#{change.keys.first})" do

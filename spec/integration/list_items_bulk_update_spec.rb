@@ -79,6 +79,46 @@ describe "/lists/:list_id/list_items/bulk_update", type: :request do
       end
     end
 
+    it "applies a copy override to the destination field and preserves the original" do
+      updates = [{ label: "quantity", data: "3", item_ids: [item.id] }]
+      options = { copy: true, existing_list_id: destination.id, fields_to_update: updates }
+      params = { item_ids: item.id, list_items: options }
+      put list_list_items_bulk_update_path(list), params:, headers: auth_params, as: :json
+
+      expect(response).to have_http_status :no_content
+      fields = destination.list_items.sole.list_item_fields
+      expect(fields.find_by!(list_item_field_configuration: target_fields["quantity"]).data).to eq "3"
+      expect(second_field.reload.data).to eq "2"
+    end
+
+    it "rejects a move containing an item from another list" do
+      outside = create(:list_item, list: create(:list, owner: other_user), user: other_user, archived_at: nil)
+      params = { item_ids: "#{item.id},#{outside.id}", list_items: { move: true, existing_list_id: destination.id } }
+      put list_list_items_bulk_update_path(list), params:, headers: auth_params, as: :json
+
+      expect(response).to have_http_status :not_found
+      expect(destination.list_items).to be_empty
+      expect(item.reload.archived_at).to be_nil
+      expect(outside.reload.archived_at).to be_nil
+    end
+
+    it "ignores items outside the source list in field and category updates" do
+      outside = create(:list_item, list: destination, user: other_user, category: "Produce", archived_at: nil)
+      ids = [item.id, outside.id]
+      updates = [
+        { label: "product", data: "Tea", item_ids: ids },
+        { label: "category", data: "Drinks", item_ids: ids }
+      ]
+      params = { item_ids: item.id, list_items: { update_current_items: true, fields_to_update: updates } }
+      put list_list_items_bulk_update_path(list), params:, headers: auth_params, as: :json
+
+      expect(response).to have_http_status :no_content
+      expect(item.reload.category).to eq "Drinks"
+      expect(first_field.reload.data).to eq "Tea"
+      expect(outside.reload.category).to eq "Produce"
+      expect(outside.list_item_fields).to be_empty
+    end
+
     it "rejects a changed template before editing or archiving the originals" do
       target_fields["quantity"].update!(data_type: "number")
       updates = [{ label: "product", data: "Butter", item_ids: [item.id] }]

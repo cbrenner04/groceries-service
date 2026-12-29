@@ -95,7 +95,9 @@ class ListsService
     def compatible_write_lists(list, user)
       candidates = user.write_lists
       source_id = list.list_item_configuration_id
-      structures = field_structures(candidates.map(&:list_item_configuration_id) | [source_id])
+      return candidates.select { |candidate| candidate.list_item_configuration_id.nil? } if source_id.nil?
+
+      structures = field_structures(candidates.filter_map(&:list_item_configuration_id) | [source_id])
       source = structures[source_id]
 
       candidates.select do |candidate|
